@@ -34,24 +34,28 @@ func TestSpeedProbe(t *testing.T) {
 	}
 	startIdx, _ := strconv.Atoi(os.Getenv("PROBE_START"))
 	total := d.SegmentCount()
-	if startIdx >= total {
-		startIdx = 0
+	if startIdx < 0 || startIdx >= total {
+		t.Fatalf("PROBE_START=%d out of range for %d segments", startIdx, total)
 	}
-	if startIdx+cnt > total {
-		cnt = total - startIdx
-	}
+	cnt = min(cnt, total-startIdx)
 	idx := make([]int, cnt)
 	for i := range idx {
 		idx[i] = startIdx + i
 	}
 
-	var bytes int64
-	d.OnBytes(func(b int64) { atomic.AddInt64(&bytes, b) })
+	var bytes atomic.Int64
+	d.OnBytes(func(b int64) { bytes.Add(b) })
 
 	t0 := time.Now()
 	d.DownloadSelected(idx)
 	el := time.Since(t0).Seconds()
 
-	t.Logf("并发参数=%-3d 实际并发=%-3d 分片=[%d,%d) 共%-4d 耗时=%6.2fs 平均=%5.2fs/片 吞吐=%6.0f KB/s",
-		n, d.maxWorkers, startIdx, startIdx+cnt, cnt, el, el/float64(cnt), float64(bytes)/1024/el)
+	if err := d.SegmentError(); err != nil {
+		t.Fatalf("download: %v", err)
+	}
+	if d.progress.completed.Load() != int64(cnt) || bytes.Load() == 0 {
+		t.Fatalf("incomplete probe: got %d/%d segments, %d bytes", d.progress.completed.Load(), cnt, bytes.Load())
+	}
+	t.Logf("并发参数=%-3d 并发上限=%-3d 分片=[%d,%d) 共%-4d 字节=%d 耗时=%6.2fs 吞吐=%6.2f MiB/s",
+		n, d.maxWorkers, startIdx, startIdx+cnt, cnt, bytes.Load(), el, float64(bytes.Load())/(1<<20)/el)
 }

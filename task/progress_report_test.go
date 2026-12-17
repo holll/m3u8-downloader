@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -96,7 +95,7 @@ func TestSnapshot_UnfinishedFallsBackToSegmentScale(t *testing.T) {
 	tk := m.tasks[gids[0]]
 
 	tk.setSegmentTotal(10)
-	atomic.StoreInt64(&tk.completedLength, 4)
+	tk.completedLength.Store(4)
 
 	snap := tk.Snapshot()
 	const segScale = 1 << 20

@@ -34,8 +34,7 @@ func aria2ErrorCode(err error) string {
 		return errCodeUnknown
 	}
 
-	var httpErr *dl.HTTPStatusError
-	if errors.As(err, &httpErr) {
+	if httpErr, ok := errors.AsType[*dl.HTTPStatusError](err); ok {
 		switch {
 		case httpErr.Status == 401 || httpErr.Status == 403 || httpErr.Status == 407:
 			return errCodeAuthFailed
@@ -47,8 +46,7 @@ func aria2ErrorCode(err error) string {
 	}
 
 	// 域名解析失败（aria2 单列此码，且与普通网络故障区分）
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return errCodeNameResolution
 	}
 
@@ -58,8 +56,7 @@ func aria2ErrorCode(err error) string {
 
 	// MkdirAll 失败（输出目录/临时目录不可建）先于权限判断，
 	// 因为「建目录被拒」比泛化的「文件打开失败」更精确
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) && pathErr.Op == "mkdir" {
+	if pathErr, ok := errors.AsType[*os.PathError](err); ok && pathErr.Op == "mkdir" {
 		return errCodeDirCreateFailed
 	}
 
@@ -67,8 +64,7 @@ func aria2ErrorCode(err error) string {
 		return errCodeFileOpenFailed
 	}
 
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if _, ok := errors.AsType[net.Error](err); ok {
 		return errCodeNetworkProblem
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||

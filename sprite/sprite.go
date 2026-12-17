@@ -178,7 +178,7 @@ func buildSamplePoints(segs []dl.Segment, cumulative []float64, totalDur float64
 		return nil
 	}
 	var points []samplePoint
-	for i := 0; i < targetN; i++ {
+	for i := range targetN {
 		t := float64(i) * totalDur / float64(targetN)
 		// 找到覆盖时间点 t 的分片
 		segIdx := findSegment(cumulative, t)

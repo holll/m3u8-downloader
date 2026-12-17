@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +41,8 @@ type Manager struct {
 	sessionFile string      // 会话文件路径（空=不保存）
 	saveTimer   *time.Timer // 防抖定时器
 	saveTimerMu sync.Mutex  // 保护 saveTimer
+
+	rateLimiter *dl.RateLimiter // 全局共享下载限速器（0=不限速）
 }
 
 // NewManager 创建管理器
@@ -62,6 +66,7 @@ func NewManager(maxConcurrent, defaultWorkers int, dir, sessionFile string) *Man
 		defaultWorker: defaultWorkers,
 		dir:           dir,
 		sessionFile:   sessionFile,
+		rateLimiter:   dl.NewRateLimiter(),
 	}
 }
 
@@ -96,6 +101,7 @@ func (m *Manager) AddURI(url string, opts Options) (string, error) {
 	}
 
 	t := NewTask(url, opts, m.onTaskUpdate)
+	t.SetLimiter(m.rateLimiter)
 
 	m.mu.Lock()
 	m.tasks[t.GID] = t
@@ -276,19 +282,13 @@ func (m *Manager) paginate(total, offset, num int) (start, end int, reversed boo
 			start = 0
 			num = tempoffset + 1
 		}
-		end = start + num
-		if end > total {
-			end = total
-		}
+		end = min(start+num, total)
 		return start, end, true
 	}
 	if total <= offset {
 		return 0, 0, false
 	}
-	end = offset + num
-	if end > total {
-		end = total
-	}
+	end = min(offset+num, total)
 	return offset, end, false
 }
 
@@ -393,18 +393,23 @@ func (m *Manager) GlobalOption() map[string]string {
 	m.mu.RLock()
 	limit := m.activeLimit
 	workers := m.defaultWorker
+	dir := m.dir
 	m.mu.RUnlock()
+	overall := int64(0)
+	if m.rateLimiter != nil {
+		overall = m.rateLimiter.Limit()
+	}
 	return map[string]string{
 		"max-concurrent-downloads":   itoa(int64(limit)),
 		"max-connection-per-server":  itoa(int64(workers)),
 		"split":                      itoa(int64(workers)),
-		"max-overall-download-limit": "0",
-		"dir":                        m.dir,
+		"max-overall-download-limit": itoa(overall),
+		"dir":                        dir,
 	}
 }
 
 // ChangeGlobalOption 修改全局配置（aria2.changeGlobalOption 兼容）。
-func (m *Manager) ChangeGlobalOption(opts map[string]interface{}) error {
+func (m *Manager) ChangeGlobalOption(opts map[string]any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if v, ok := opts["max-concurrent-downloads"]; ok {
@@ -420,6 +425,14 @@ func (m *Manager) ChangeGlobalOption(opts map[string]interface{}) error {
 	if v, ok := opts["split"]; ok {
 		if n := toInt(v); n > 0 {
 			m.defaultWorker = n
+		}
+	}
+	if v, ok := opts["max-overall-download-limit"]; ok {
+		if limit, ok := parseByteLimit(v); ok {
+			if m.rateLimiter == nil {
+				m.rateLimiter = dl.NewRateLimiter()
+			}
+			m.rateLimiter.SetLimit(limit)
 		}
 	}
 	if v, ok := opts["dir"]; ok {
@@ -468,7 +481,7 @@ func (m *Manager) GetOption(gid string) (map[string]string, error) {
 }
 
 // ChangeOption 修改单个任务的选项（aria2.changeOption 兼容）。
-func (m *Manager) ChangeOption(gid string, opts map[string]interface{}) error {
+func (m *Manager) ChangeOption(gid string, opts map[string]any) error {
 	t, err := m.getTask(gid)
 	if err != nil {
 		return err
@@ -509,11 +522,11 @@ func (m *Manager) ChangeUri(gid string, fileIndex int, delUris, addUris []string
 
 // GetPeers 返回任务的 BT peer 列表（aria2.getPeers 兼容）。
 // 与 aria2 一致：任务存在时返回空列表（非 BT 任务无 peer）；任务不存在返回错误。
-func (m *Manager) GetPeers(gid string) ([]interface{}, error) {
+func (m *Manager) GetPeers(gid string) ([]any, error) {
 	if _, err := m.getTask(gid); err != nil {
 		return nil, err
 	}
-	return []interface{}{}, nil
+	return []any{}, nil
 }
 
 // GetServers 返回任务各文件的服务器连接信息（aria2.getServers 兼容）。
@@ -580,10 +593,7 @@ func (m *Manager) ChangePosition(gid string, pos int, how string) (int, error) {
 	var dest int
 	switch how {
 	case "POS_SET":
-		dest = pos
-		if dest > last {
-			dest = last
-		}
+		dest = min(pos, last)
 	case "POS_CUR":
 		dest = cur + pos
 		if pos > 0 {
@@ -594,10 +604,7 @@ func (m *Manager) ChangePosition(gid string, pos int, how string) (int, error) {
 			dest = 0
 		}
 	case "POS_END":
-		dest = last + pos
-		if dest > last {
-			dest = last
-		}
+		dest = min(last+pos, last)
 	default:
 		return 0, fmt.Errorf("illegal how: %s", how)
 	}
@@ -634,12 +641,27 @@ func (m *Manager) ChangePosition(gid string, pos int, how string) (int, error) {
 
 func (m *Manager) getTask(gid string) (*Task, error) {
 	m.mu.RLock()
-	t, ok := m.tasks[gid]
-	m.mu.RUnlock()
-	if !ok {
+	defer m.mu.RUnlock()
+	if t, ok := m.tasks[gid]; ok {
+		return t, nil
+	}
+	if gid == "" {
 		return nil, fmt.Errorf("task not found: %s", gid)
 	}
-	return t, nil
+	// aria2 的许多 GID 参数允许唯一前缀；完整 GID 优先，前缀必须无歧义。
+	var found *Task
+	for id, t := range m.tasks {
+		if strings.HasPrefix(id, gid) {
+			if found != nil {
+				return nil, fmt.Errorf("GID prefix is ambiguous: %s", gid)
+			}
+			found = t
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("task not found: %s", gid)
+	}
+	return found, nil
 }
 
 func (m *Manager) tryStartTask(t *Task) {
@@ -755,10 +777,8 @@ func (m *Manager) pushStopped(gid string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// 去重：同一 GID 只应在 stoppedList 中出现一次，否则 tellStopped 会返回重复项
-	for _, id := range m.stoppedList {
-		if id == gid {
-			return
-		}
+	if slices.Contains(m.stoppedList, gid) {
+		return
 	}
 	m.stoppedList = append(m.stoppedList, gid)
 	if len(m.stoppedList) > m.stoppedMax {
@@ -845,6 +865,7 @@ func (m *Manager) LoadSession(path string) error {
 			continue
 		}
 		t := RestoreTask(entry, m.onTaskUpdate)
+		t.SetLimiter(m.rateLimiter)
 		m.tasks[t.GID] = t
 		m.taskOrder = append(m.taskOrder, t.GID)
 	}

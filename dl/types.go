@@ -50,26 +50,26 @@ type Segment struct {
 
 // ProgressTracker 线程安全的进度跟踪器
 type ProgressTracker struct {
-	completed int64 // atomic
-	failed    int64 // atomic
+	completed atomic.Int64 // atomic
+	failed    atomic.Int64 // atomic
 	total     int64
 	mu        sync.Mutex
 }
 
 // Done 标记一个切片下载完成
 func (p *ProgressTracker) Done() {
-	atomic.AddInt64(&p.completed, 1)
+	p.completed.Add(1)
 }
 
 // Fail 标记一个切片下载失败
 func (p *ProgressTracker) Fail() {
-	atomic.AddInt64(&p.failed, 1)
+	p.failed.Add(1)
 }
 
 // Draw 绘制进度条到 stdout（单 goroutine 调用）
 func (p *ProgressTracker) Draw(prefix string, width int) {
-	done := atomic.LoadInt64(&p.completed)
-	failed := atomic.LoadInt64(&p.failed)
+	done := p.completed.Load()
+	failed := p.failed.Load()
 	total := p.total
 	ok := done - failed // 实际成功数
 

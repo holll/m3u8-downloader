@@ -2,6 +2,8 @@ package rpc
 
 import (
 	"encoding/json"
+	"errors"
+	"slices"
 
 	"m3u8-downloader/task"
 )
@@ -9,7 +11,7 @@ import (
 // ============================== 方法路由表 ==============================
 
 // MethodHandler RPC 方法处理函数
-type MethodHandler func(params json.RawMessage, mgr *task.Manager) (interface{}, error)
+type MethodHandler func(params json.RawMessage, mgr *task.Manager) (any, error)
 
 var methodTable map[string]MethodHandler
 
@@ -60,7 +62,7 @@ func Dispatch(method string) (MethodHandler, bool) {
 
 // ============================== aria2.addUri ==============================
 
-func handleAddURI(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleAddURI(params json.RawMessage, mgr *task.Manager) (any, error) {
 	// params: [ [url1, url2...], options ]
 	var arr []json.RawMessage
 	if err := json.Unmarshal(params, &arr); err != nil || len(arr) < 1 {
@@ -76,7 +78,7 @@ func handleAddURI(params json.RawMessage, mgr *task.Manager) (interface{}, error
 	// getOption 的结果，而 getOption 按 aria2 规范返回字符串。
 	opts := task.Options{MaxWorkers: mgr.DefaultWorkers()}
 	if len(arr) >= 2 {
-		var m map[string]interface{}
+		var m map[string]any
 		if err := json.Unmarshal(arr[1], &m); err == nil && m != nil {
 			opts = task.OptionsFromMap(m, mgr.DefaultWorkers())
 		}
@@ -92,23 +94,46 @@ func handleAddURI(params json.RawMessage, mgr *task.Manager) (interface{}, error
 
 // ============================== aria2.tellStatus ==============================
 
-func handleTellStatus(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleTellStatus(params json.RawMessage, mgr *task.Manager) (any, error) {
+	var arr []json.RawMessage
+	if err := json.Unmarshal(params, &arr); err != nil || len(arr) < 1 {
+		return nil, errParams
+	}
 	var gid string
-	if err := parseParams(params, &gid); err != nil {
+	if err := json.Unmarshal(arr[0], &gid); err != nil || gid == "" {
+		return nil, errParams
+	}
+	var keys []string
+	if len(arr) >= 2 {
+		var err error
+		if keys, err = parseKeys(arr[1]); err != nil {
+			return nil, err
+		}
+	}
+	status, err := mgr.Status(gid)
+	if err != nil {
 		return nil, err
 	}
-	return mgr.Status(gid)
+	return projectStatus(status, keys), nil
 }
 
 // ============================== aria2.tellActive ==============================
 
-func handleTellActive(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
-	return mgr.TellActive(), nil
+func handleTellActive(params json.RawMessage, mgr *task.Manager) (any, error) {
+	var keys []string
+	var arr []json.RawMessage
+	if err := json.Unmarshal(params, &arr); err == nil && len(arr) > 0 {
+		var err error
+		if keys, err = parseKeys(arr[0]); err != nil {
+			return nil, err
+		}
+	}
+	return projectStatuses(mgr.TellActive(), keys), nil
 }
 
 // ============================== aria2.tellWaiting ==============================
 
-func handleTellWaiting(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleTellWaiting(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(params, &arr); err != nil {
 		return mgr.TellWaiting(0, 1000), nil
@@ -120,12 +145,19 @@ func handleTellWaiting(params json.RawMessage, mgr *task.Manager) (interface{}, 
 	if len(arr) >= 2 {
 		json.Unmarshal(arr[1], &num)
 	}
-	return mgr.TellWaiting(offset, num), nil
+	var keys []string
+	if len(arr) >= 3 {
+		var err error
+		if keys, err = parseKeys(arr[2]); err != nil {
+			return nil, err
+		}
+	}
+	return projectStatuses(mgr.TellWaiting(offset, num), keys), nil
 }
 
 // ============================== aria2.tellStopped ==============================
 
-func handleTellStopped(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleTellStopped(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(params, &arr); err != nil {
 		return mgr.TellStopped(0, 1000), nil
@@ -137,12 +169,61 @@ func handleTellStopped(params json.RawMessage, mgr *task.Manager) (interface{}, 
 	if len(arr) >= 2 {
 		json.Unmarshal(arr[1], &num)
 	}
-	return mgr.TellStopped(offset, num), nil
+	var keys []string
+	if len(arr) >= 3 {
+		var err error
+		if keys, err = parseKeys(arr[2]); err != nil {
+			return nil, err
+		}
+	}
+	return projectStatuses(mgr.TellStopped(offset, num), keys), nil
+}
+
+// parseKeys 解析 aria2 的可选 keys 参数；空数组沿用“返回全部字段”的宽容行为。
+func parseKeys(raw json.RawMessage) ([]string, error) {
+	var keys []string
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return nil, errParams
+	}
+	return keys, nil
+}
+
+// projectStatus 按 aria2 tell* 的 keys 参数裁剪字段，避免向客户端返回未请求的字段。
+func projectStatus(status task.TaskStatus, keys []string) any {
+	if len(keys) == 0 {
+		return status
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		return status
+	}
+	var all map[string]any
+	if err := json.Unmarshal(raw, &all); err != nil {
+		return status
+	}
+	out := make(map[string]any, len(keys))
+	for _, key := range keys {
+		if value, ok := all[key]; ok {
+			out[key] = value
+		}
+	}
+	return out
+}
+
+func projectStatuses(list []task.TaskStatus, keys []string) any {
+	if len(keys) == 0 {
+		return list
+	}
+	out := make([]any, 0, len(list))
+	for _, status := range list {
+		out = append(out, projectStatus(status, keys))
+	}
+	return out
 }
 
 // ============================== aria2.remove ==============================
 
-func handleRemove(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleRemove(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -155,7 +236,7 @@ func handleRemove(params json.RawMessage, mgr *task.Manager) (interface{}, error
 
 // ============================== aria2.removeDownloadResult ==============================
 
-func handleRemoveDownloadResult(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleRemoveDownloadResult(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -168,7 +249,7 @@ func handleRemoveDownloadResult(params json.RawMessage, mgr *task.Manager) (inte
 
 // ============================== aria2.pause ==============================
 
-func handlePause(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handlePause(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -181,7 +262,7 @@ func handlePause(params json.RawMessage, mgr *task.Manager) (interface{}, error)
 
 // ============================== aria2.unpause ==============================
 
-func handleUnpause(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleUnpause(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -194,13 +275,13 @@ func handleUnpause(params json.RawMessage, mgr *task.Manager) (interface{}, erro
 
 // ============================== aria2.getGlobalStat ==============================
 
-func handleGetGlobalStat(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetGlobalStat(params json.RawMessage, mgr *task.Manager) (any, error) {
 	return mgr.GlobalStat(), nil
 }
 
 // ============================== aria2.getVersion ==============================
 
-func handleGetVersion(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetVersion(params json.RawMessage, mgr *task.Manager) (any, error) {
 	// enabledFeatures 必须如实声明：本程序不内置 BT/Metalink 引擎，
 	// 告知 AriaNg 后其会自动隐藏种子上传等不支持的入口。
 	return task.VersionInfo{
@@ -213,7 +294,7 @@ func handleGetVersion(params json.RawMessage, mgr *task.Manager) (interface{}, e
 
 // ============================== aria2.getSessionInfo ==============================
 
-func handleGetSessionInfo(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetSessionInfo(params json.RawMessage, mgr *task.Manager) (any, error) {
 	return task.SessionInfo{ID: "m3u8-downloader-session"}, nil
 }
 
@@ -228,8 +309,8 @@ type multicallReq struct {
 // multicallFault 构造 multicall 中单个子调用的失败项。
 // 对应 aria2 RpcMethod::createErrorResponse：JSON-RPC 模式下为 {"code","message"} 对象，
 // 且不像成功项那样再包一层数组。
-func multicallFault(code int, message string) map[string]interface{} {
-	return map[string]interface{}{"code": code, "message": message}
+func multicallFault(code int, message string) map[string]any {
+	return map[string]any{"code": code, "message": message}
 }
 
 // handleMulticall 处理 system.multicall。
@@ -239,40 +320,58 @@ func multicallFault(code int, message string) map[string]interface{} {
 //   - 成功项为 [value]（单元素数组），失败项为 {"code","message"} 对象。
 //
 // AriaNg 的重试功能依赖该格式（aria2TaskService.retryTask 取 response.data[i][0]）。
-func handleMulticall(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleMulticall(params json.RawMessage, mgr *task.Manager) (any, error) {
+	return handleMulticallWithSecret(params, mgr, "")
+}
+
+// parseMulticallCalls 解析 aria2 的 params 外层包裹或兼容未包裹写法。
+func parseMulticallCalls(params json.RawMessage) ([]multicallReq, bool) {
 	var outer []json.RawMessage
 	if err := json.Unmarshal(params, &outer); err != nil || len(outer) == 0 {
-		return nil, errParams
+		return nil, false
 	}
-
 	var calls []multicallReq
 	if err := json.Unmarshal(outer[0], &calls); err != nil {
 		// 兼容未包外层的 [{methodName,params}, ...] 写法
 		if err := json.Unmarshal(params, &calls); err != nil {
-			return nil, errParams
+			return nil, false
 		}
 	}
+	return calls, true
+}
 
-	results := make([]interface{}, 0, len(calls))
+func handleMulticallWithSecret(params json.RawMessage, mgr *task.Manager, secret string) (any, error) {
+	calls, ok := parseMulticallCalls(params)
+	if !ok {
+		return nil, errParams
+	}
+
+	results := make([]any, 0, len(calls))
 	for _, call := range calls {
-		h, ok := methodTable[call.MethodName]
-		if !ok {
-			results = append(results, multicallFault(1, "Method not found: "+call.MethodName))
-			continue
-		}
 		// aria2 禁止递归 multicall
 		if call.MethodName == "system.multicall" {
 			results = append(results, multicallFault(1, "Recursive system.multicall forbidden."))
 			continue
 		}
+		h, ok := methodTable[call.MethodName]
+		if !ok {
+			results = append(results, multicallFault(1, "Method not found: "+call.MethodName))
+			continue
+		}
 		// 将 params 数组重新序列化为 json.RawMessage
 		paramsBytes, _ := json.Marshal(call.Params)
 		paramsRaw := json.RawMessage(paramsBytes)
+		// aria2 要求每个非系统子调用独立携带 token:<secret>；缺失或错误
+		// 只影响当前子调用，其他子调用继续执行并正常返回。
+		if secret != "" && !isSystemAuthExempt(call.MethodName) && !tokenMatchesSecret(paramsRaw, secret) {
+			results = append(results, multicallFault(1, "Unauthorized"))
+			continue
+		}
 		// 移除 token（aria2 兼容）
 		paramsRaw = stripToken(paramsRaw)
 		result, err := h(paramsRaw, mgr)
 		if err != nil {
-			if rpcErr, ok := err.(*RPCError); ok {
+			if rpcErr, ok := errors.AsType[*RPCError](err); ok {
 				results = append(results, multicallFault(rpcErr.Code, rpcErr.Message))
 			} else {
 				results = append(results, multicallFault(1, err.Error()))
@@ -280,7 +379,7 @@ func handleMulticall(params json.RawMessage, mgr *task.Manager) (interface{}, er
 			continue
 		}
 		// 成功：包成单元素数组（aria2 规范）
-		results = append(results, []interface{}{result})
+		results = append(results, []any{result})
 	}
 	return results, nil
 }
@@ -289,22 +388,23 @@ func handleMulticall(params json.RawMessage, mgr *task.Manager) (interface{}, er
 
 // --- system.listMethods ---
 
-func handleListMethods(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleListMethods(params json.RawMessage, mgr *task.Manager) (any, error) {
 	methods := make([]string, 0, len(methodTable))
 	for m := range methodTable {
 		methods = append(methods, m)
 	}
+	slices.Sort(methods)
 	return methods, nil
 }
 
 // --- 全局选项 ---
 
-func handleGetGlobalOption(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetGlobalOption(params json.RawMessage, mgr *task.Manager) (any, error) {
 	return mgr.GlobalOption(), nil
 }
 
-func handleChangeGlobalOption(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
-	var opts map[string]interface{}
+func handleChangeGlobalOption(params json.RawMessage, mgr *task.Manager) (any, error) {
+	var opts map[string]any
 	if err := parseParams(params, &opts); err != nil {
 		return nil, err
 	}
@@ -316,21 +416,21 @@ func handleChangeGlobalOption(params json.RawMessage, mgr *task.Manager) (interf
 
 // --- 关闭 ---
 
-func handleShutdown(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleShutdown(params json.RawMessage, mgr *task.Manager) (any, error) {
 	mgr.RequestShutdown()
 	return "OK", nil
 }
 
 // --- 批量清理 ---
 
-func handlePurgeDownloadResult(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handlePurgeDownloadResult(params json.RawMessage, mgr *task.Manager) (any, error) {
 	mgr.PurgeDownloadResult()
 	return "OK", nil
 }
 
 // --- 单任务选项 ---
 
-func handleGetOption(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetOption(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -338,9 +438,9 @@ func handleGetOption(params json.RawMessage, mgr *task.Manager) (interface{}, er
 	return mgr.GetOption(gid)
 }
 
-func handleChangeOption(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleChangeOption(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
-	var opts map[string]interface{}
+	var opts map[string]any
 	if err := parseParams2(params, &gid, &opts); err != nil {
 		return nil, err
 	}
@@ -352,7 +452,7 @@ func handleChangeOption(params json.RawMessage, mgr *task.Manager) (interface{},
 
 // --- URI / Files ---
 
-func handleGetUris(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetUris(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -360,7 +460,7 @@ func handleGetUris(params json.RawMessage, mgr *task.Manager) (interface{}, erro
 	return mgr.GetUris(gid)
 }
 
-func handleGetFiles(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetFiles(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -370,12 +470,12 @@ func handleGetFiles(params json.RawMessage, mgr *task.Manager) (interface{}, err
 
 // --- 全部暂停/恢复 ---
 
-func handlePauseAll(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handlePauseAll(params json.RawMessage, mgr *task.Manager) (any, error) {
 	mgr.PauseAll()
 	return "OK", nil
 }
 
-func handleUnpauseAll(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleUnpauseAll(params json.RawMessage, mgr *task.Manager) (any, error) {
 	mgr.UnpauseAll()
 	return "OK", nil
 }
@@ -384,7 +484,7 @@ func handleUnpauseAll(params json.RawMessage, mgr *task.Manager) (interface{}, e
 
 // handleChangePosition 调整任务在等待队列中的位置。
 // params: [gid, pos, how]，pos 为整数（可为负），how ∈ POS_SET/POS_CUR/POS_END。
-func handleChangePosition(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleChangePosition(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(params, &arr); err != nil || len(arr) < 3 {
 		return nil, errParams
@@ -411,7 +511,7 @@ func handleChangePosition(params json.RawMessage, mgr *task.Manager) (interface{
 
 // handleChangeUri 增减任务关联的 URI。
 // params: [gid, fileIndex, delUris, addUris, position(可选)]。
-func handleChangeUri(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleChangeUri(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(params, &arr); err != nil || len(arr) < 4 {
 		return nil, errParams
@@ -441,7 +541,7 @@ func handleChangeUri(params json.RawMessage, mgr *task.Manager) (interface{}, er
 // ============================== aria2.getServers ==============================
 
 // handleGetServers 返回任务各文件的服务器连接信息（仅 active 状态）。
-func handleGetServers(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetServers(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -456,7 +556,7 @@ func handleGetServers(params json.RawMessage, mgr *task.Manager) (interface{}, e
 // ============================== aria2.getPeers ==============================
 
 // handleGetPeers 返回任务 peer 列表（m3u8 任务非 BT，任务存在即返回空数组）。
-func handleGetPeers(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleGetPeers(params json.RawMessage, mgr *task.Manager) (any, error) {
 	var gid string
 	if err := parseParams(params, &gid); err != nil {
 		return nil, err
@@ -471,7 +571,7 @@ func handleGetPeers(params json.RawMessage, mgr *task.Manager) (interface{}, err
 // ============================== aria2.saveSession ==============================
 
 // handleSaveSession 将会话立即写入 session-file。
-func handleSaveSession(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleSaveSession(params json.RawMessage, mgr *task.Manager) (any, error) {
 	if err := mgr.SaveSessionNow(); err != nil {
 		return nil, &RPCError{Code: 1, Message: err.Error()}
 	}
@@ -480,7 +580,7 @@ func handleSaveSession(params json.RawMessage, mgr *task.Manager) (interface{}, 
 
 // ============================== system.listNotifications ==============================
 
-func handleListNotifications(params json.RawMessage, mgr *task.Manager) (interface{}, error) {
+func handleListNotifications(params json.RawMessage, mgr *task.Manager) (any, error) {
 	return []string{
 		"aria2.onDownloadStart",
 		"aria2.onDownloadPause",

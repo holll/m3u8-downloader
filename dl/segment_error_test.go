@@ -37,6 +37,18 @@ func newSegmentServer(t *testing.T, failingSeg string) *httptest.Server {
 	return srv
 }
 
+func TestFetchRejectsTruncatedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "12")
+		io.WriteString(w, "short")
+	}))
+	defer srv.Close()
+	d := New(Config{M3U8URL: srv.URL, OutputDir: t.TempDir()})
+	if data, err := d.fetch(srv.URL); data != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("fetch = %q, %v; want no data and unexpected EOF", data, err)
+	}
+}
+
 func writeTS(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte{0x47, 0x40, 0x00, 0x10})
 }
@@ -60,8 +72,8 @@ func TestSegmentError_KeepsRootCause(t *testing.T) {
 		t.Fatal("want segment error for the 404 segment, got nil")
 	}
 
-	var httpErr *HTTPStatusError
-	if !errors.As(err, &httpErr) {
+	httpErr, ok := errors.AsType[*HTTPStatusError](err)
+	if !ok {
 		t.Fatalf("err = %v (%T), want *HTTPStatusError extractable", err, err)
 	}
 	if httpErr.Status != http.StatusNotFound {

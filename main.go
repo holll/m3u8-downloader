@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -39,7 +38,7 @@ func main() {
 			if c.Int("rpc-listen-port") != 0 {
 				runServer(c)
 			} else {
-				runCLI(c)
+				return runCLI(c)
 			}
 			return nil
 		},
@@ -177,15 +176,13 @@ func peekArg(args []string, name string) string {
 
 // ============================== CLI 模式 ==============================
 
-func runCLI(c *cli.Context) {
+func runCLI(c *cli.Context) error {
 	fmt.Println("[功能]:多线程下载直播流m3u8视屏（支持 TS/fMP4）\n[提醒]:下载失败，请使用 -ht=v2\n[提醒]:fMP4 流需要 ffmpeg 进行合并\n[提醒]:进度条中途下载失败，可重复执行断点续传")
-	runtime.GOMAXPROCS(runtime.NumCPU())
 	now := time.Now()
 
 	m3u8Url := c.String("u")
 	if !strings.HasPrefix(m3u8Url, "http") || m3u8Url == "" {
-		cli.ShowAppHelp(c)
-		return
+		return cli.ShowAppHelp(c)
 	}
 
 	pwd, _ := os.Getwd()
@@ -196,8 +193,7 @@ func runCLI(c *cli.Context) {
 	outputDir := filepath.Join(pwd, oName)
 	if isExist, _ := util.PathExists(outputDir); !isExist {
 		if err := os.MkdirAll(outputDir, 0755); err != nil {
-			fmt.Printf("\n[Failed] 创建目录失败: %v\n", err)
-			return
+			return fmt.Errorf("[Failed] 创建目录失败: %w", err)
 		}
 	}
 
@@ -214,8 +210,7 @@ func runCLI(c *cli.Context) {
 	})
 
 	if err := d.Parse(); err != nil {
-		fmt.Printf("\n[Failed] 解析 m3u8 失败: %v\n", err)
-		return
+		return fmt.Errorf("[Failed] 解析 m3u8 失败: %w", err)
 	}
 	d.AutoName(pwd)
 
@@ -229,17 +224,17 @@ func runCLI(c *cli.Context) {
 	fmt.Println()
 
 	d.DownloadAll()
-
+	if err := d.SegmentError(); err != nil {
+		return fmt.Errorf("[Failed] 下载分片失败: %w", err)
+	}
 	if err := d.Verify(); err != nil {
-		fmt.Printf("\n[Failed] %v\n", err)
-		return
+		return fmt.Errorf("[Failed] %w", err)
 	}
 
 	fmt.Print("正在合并...")
 	mv, err := d.Merge()
 	if err != nil {
-		fmt.Printf("\n[Failed] 合并失败: %v\n", err)
-		return
+		return fmt.Errorf("[Failed] 合并失败: %w", err)
 	}
 
 	if d.AutoClear() {
@@ -248,6 +243,7 @@ func runCLI(c *cli.Context) {
 
 	util.DrawProgressBar("Merging", 1.0, dl.ProgressWidth, mv)
 	fmt.Printf("\n[Success] 下载保存路径：%s | 共耗时: %6.2fs\n", mv, time.Since(now).Seconds())
+	return nil
 }
 
 // ============================== RPC Server 模式 ==============================

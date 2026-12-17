@@ -2,10 +2,12 @@ package dl
 
 import (
 	"crypto/tls"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,9 +33,11 @@ type Config struct {
 	AutoClear  bool
 	AutoName   bool
 	Cookie     string
+	Header     []string // 额外请求头，每项格式 "Name: value"（AriaNg header 数组）
 	Insecure   bool
-	Quiet      bool // 静默模式：不打印终端进度条（Server 模式）
-	MaxRetry   int  // 单分片最大重试次数（0 或不设置 = 无限）
+	Quiet      bool         // 静默模式：不打印终端进度条（Server 模式）
+	MaxRetry   int          // 单分片最大重试次数（0 或不设置 = 无限）
+	Limiter    *RateLimiter // 共享全局限速器；nil 或 limit=0 表示不限速
 }
 
 // ============================== Downloader ==============================
@@ -55,6 +59,7 @@ type Downloader struct {
 	hostType    string
 	quiet       bool // 不打印进度条
 	maxRetry    int  // 单分片最大重试次数
+	limiter     *RateLimiter
 	reqOpts     *grequests.RequestOptions
 	progress    *ProgressTracker
 
@@ -67,7 +72,7 @@ type Downloader struct {
 	segErrOnce sync.Once
 	segErr     error
 
-	inflight int64 // 正在处理的切片数（atomic，供 aria2 connections 字段上报）
+	inflight atomic.Int64 // 正在处理的切片数（atomic，供 aria2 connections 字段上报）
 
 	// key 缓存：URI → keyData，并发安全
 	keyCache   map[string][]byte
@@ -86,6 +91,7 @@ func New(cfg Config) *Downloader {
 		autoName:   cfg.AutoName,
 		quiet:      cfg.Quiet,
 		maxRetry:   cfg.MaxRetry,
+		limiter:    cfg.Limiter,
 		keyCache:   make(map[string][]byte),
 	}
 	if d.maxWorkers <= 0 {
@@ -96,7 +102,7 @@ func New(cfg Config) *Downloader {
 	if d.maxRetry <= 0 {
 		d.maxRetry = 5
 	}
-	d.initRequestOptions(cfg.Cookie, cfg.Insecure)
+	d.initRequestOptions(cfg.Cookie, cfg.Insecure, cfg.Header)
 	return d
 }
 
@@ -132,7 +138,7 @@ func (d *Downloader) OnSegmentDone(fn func(index int)) { d.onSegmentDone = fn }
 
 // Inflight 返回当前正在处理的切片数（即实际并发度）。
 // 供 aria2 的 connections 字段使用：它随剩余切片数下降而回落，而非恒等于配置的线程数。
-func (d *Downloader) Inflight() int { return int(atomic.LoadInt64(&d.inflight)) }
+func (d *Downloader) Inflight() int { return int(d.inflight.Load()) }
 
 // SegmentTotal 返回解析到的 total segments (供外部读取)
 func (d *Downloader) SegmentTotal() int64 { return int64(len(d.segments)) }
@@ -172,7 +178,7 @@ func (d *Downloader) AutoNamed() bool { return d.autoNamed }
 
 // --- 请求初始化 ---
 
-func (d *Downloader) initRequestOptions(cookie string, insecure bool) {
+func (d *Downloader) initRequestOptions(cookie string, insecure bool, headers []string) {
 	transport := &http.Transport{
 		// 读取 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 环境变量（start.bat 中设置的代理由此生效）。
 		// 环境变量未设置时返回 nil，等价于直连；NO_PROXY 可用于放行不走代理的地址。
@@ -191,6 +197,14 @@ func (d *Downloader) initRequestOptions(cookie string, insecure bool) {
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   30 * time.Second,
+		// Let net/http forward redirect headers. Set this before using the
+		// client so grequests never modifies the shared client or options.
+		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+			if len(via) >= 30 {
+				return grequests.ErrRedirectLimitExceeded
+			}
+			return nil
+		},
 	}
 
 	referer, _ := util.GetHost(d.m3u8URL, "v2")
@@ -206,5 +220,65 @@ func (d *Downloader) initRequestOptions(cookie string, insecure bool) {
 	if cookie != "" {
 		opts.Headers["Cookie"] = cookie
 	}
+	// 自定义 header 最后写入，允许覆盖内置 Accept/Referer 等；AriaNg 以数组
+	// 发送 header，每一项通常是一条 "Name: value"（分段下载时也按同样方式解析）。
+	// RequestOptions.Headers 是单值 map，同名重复头会被后面的值覆盖；记录每个
+	// 头名的全部值，并在 BeforeRequest 中一次性写回，以保留重复头的顺序与数量。
+	headerValues := make(map[string][]string)
+	for _, raw := range headers {
+		for line := range strings.SplitSeq(raw, "\n") {
+			name, value, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			value = strings.TrimSpace(value)
+			if strings.EqualFold(name, "User-Agent") {
+				// net/http 只发送第一个 User-Agent，重复时沿用最后一个值。
+				opts.UserAgent = value
+				continue
+			}
+			canonical := http.CanonicalHeaderKey(name)
+			opts.Headers[canonical] = value
+			headerValues[canonical] = append(headerValues[canonical], value)
+		}
+	}
+	if len(headerValues) > 0 {
+		opts.BeforeRequest = func(req *http.Request) error {
+			for name, values := range headerValues {
+				req.Header.Del(name)
+				for _, value := range values {
+					req.Header.Add(name, value)
+				}
+			}
+			return nil
+		}
+	}
 	d.reqOpts = opts
+}
+
+func (d *Downloader) fetch(rawURL string) ([]byte, error) {
+	resp, err := grequests.Get(rawURL, grequests.FromRequestOptions(d.reqOpts))
+	if err != nil {
+		return nil, err
+	}
+	body := resp.RawResponse.Body
+	defer body.Close()
+	if !resp.Ok {
+		return nil, newHTTPStatusError(resp.StatusCode, rawURL)
+	}
+	// Don't preallocate based on the server's Content-Length. Discard partial
+	// bodies rather than handing them to the parsers or writing them to disk.
+	var reader io.Reader = body
+	if d.limiter != nil {
+		reader = &rateLimitedReader{r: body, limiter: d.limiter}
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }

@@ -3,7 +3,9 @@ package task
 
 import (
 	"encoding/json"
+	"math"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -82,12 +84,12 @@ type TaskStatus struct {
 	// Bittorrent 仅对 BT 任务输出。普通 m3u8 任务保持 nil（omitempty 省略），
 	// 避免 AriaNg 因收到 {"bittorrent":{}}（JS 中为空对象也为 truthy）误判为 BT 下载
 	// 而去调用 aria2.getPeers。
-	Bittorrent  interface{} `json:"bittorrent,omitempty"`
-	InfoHash    string      `json:"infoHash"`
-	NumPieces   string      `json:"numPieces"`
-	PieceLength string      `json:"pieceLength"`
-	FollowedBy  []string    `json:"followedBy"`
-	BelongsTo   string      `json:"belongsTo"`
+	Bittorrent  any      `json:"bittorrent,omitempty"`
+	InfoHash    string   `json:"infoHash"`
+	NumPieces   string   `json:"numPieces"`
+	PieceLength string   `json:"pieceLength"`
+	FollowedBy  []string `json:"followedBy"`
+	BelongsTo   string   `json:"belongsTo"`
 }
 
 // GlobalStat aria2.getGlobalStat 返回
@@ -159,19 +161,19 @@ func formatInt(v int64) string {
 
 // Options addUri 传入的任务选项
 type Options struct {
-	Dir        string `json:"dir"`
-	Out        string `json:"out"`
-	Cookie     string `json:"cookie,omitempty"`
-	Header     string `json:"header,omitempty"` // 暂未使用
-	MaxWorkers int    `json:"max-connection-per-server,omitempty"`
-	MaxRetry   int    `json:"max-retry,omitempty"` // 分片重试次数（0 = 取默认值 5）
-	Pause      bool   `json:"pause,omitempty"`     // 入队即暂停（不自动开始）
+	Dir        string   `json:"dir"`
+	Out        string   `json:"out"`
+	Cookie     string   `json:"cookie,omitempty"`
+	Header     []string `json:"header,omitempty"` // 额外请求头 "Name: value"
+	MaxWorkers int      `json:"max-connection-per-server,omitempty"`
+	MaxRetry   int      `json:"max-retry,omitempty"` // 分片重试次数（0 = 取默认值 5）
+	Pause      bool     `json:"pause,omitempty"`     // 入队即暂停（不自动开始）
 }
 
 // OptionsFromMap 将 aria2 addUri 的 options 对象转换为 Options。
 // 类型需宽容：AriaNg 重试时会把 getOption 的返回值原样回传，数值型选项是字符串
 // （如 "max-connection-per-server":"16"），而新建任务时同一选项可能是数字。
-func OptionsFromMap(m map[string]interface{}, defaultWorkers int) Options {
+func OptionsFromMap(m map[string]any, defaultWorkers int) Options {
 	opts := Options{MaxWorkers: defaultWorkers}
 	if s, ok := m["dir"].(string); ok {
 		opts.Dir = s
@@ -182,9 +184,7 @@ func OptionsFromMap(m map[string]interface{}, defaultWorkers int) Options {
 	if s, ok := m["cookie"].(string); ok {
 		opts.Cookie = s
 	}
-	if s, ok := m["header"].(string); ok {
-		opts.Header = s
-	}
+	opts.Header = parseHeaderValues(m["header"])
 	if n := toInt(m["max-connection-per-server"]); n > 0 {
 		opts.MaxWorkers = n
 	}
@@ -202,17 +202,19 @@ func OptionsFromMap(m map[string]interface{}, defaultWorkers int) Options {
 
 // SessionEntry 会话文件中的单个任务条目，用于重启后恢复。
 type SessionEntry struct {
-	GID               string `json:"gid"`
-	URL               string `json:"url"`
-	Dir               string `json:"dir"`
-	Out               string `json:"out"`
-	Cookie            string `json:"cookie,omitempty"`
-	MaxWorkers        int    `json:"maxWorkers"`
-	Status            string `json:"status"`
-	TempDir           string `json:"tempDir,omitempty"`
-	TotalSegments     int64  `json:"totalSegments"`
-	CompletedSegments int64  `json:"completedSegments"`
-	BytesReceived     int64  `json:"bytesReceived"`
+	GID               string   `json:"gid"`
+	URL               string   `json:"url"`
+	Dir               string   `json:"dir"`
+	Out               string   `json:"out"`
+	Cookie            string   `json:"cookie,omitempty"`
+	Header            []string `json:"header,omitempty"`
+	MaxWorkers        int      `json:"maxWorkers"`
+	MaxRetry          int      `json:"maxRetry,omitempty"`
+	Status            string   `json:"status"`
+	TempDir           string   `json:"tempDir,omitempty"`
+	TotalSegments     int64    `json:"totalSegments"`
+	CompletedSegments int64    `json:"completedSegments"`
+	BytesReceived     int64    `json:"bytesReceived"`
 }
 
 // ============================== 进度持久化 ==============================
@@ -230,7 +232,7 @@ type ProgressFile struct {
 // ============================== 辅助 ==============================
 
 // toInt 从 interface{} 提取 int 值（支持 float64, json.Number, string）。
-func toInt(v interface{}) int {
+func toInt(v any) int {
 	switch val := v.(type) {
 	case float64:
 		return int(val)
@@ -247,7 +249,7 @@ func toInt(v interface{}) int {
 
 // toBool 从 interface{} 提取 bool。
 // aria2 的布尔选项在 JSON 中可以是 bool，AriaNg 构造 addUri 时则会写成字符串 "true"。
-func toBool(v interface{}) bool {
+func toBool(v any) bool {
 	switch val := v.(type) {
 	case bool:
 		return val
@@ -257,6 +259,88 @@ func toBool(v interface{}) bool {
 	default:
 		return false
 	}
+}
+
+// parseHeaderValues 宽容解析 aria2 的 header 选项：AriaNg 发送字符串数组，
+// 官方 aria2 的 getOption 返回换行分隔的字符串。两者都接受，并去掉空白项。
+func parseHeaderValues(v any) []string {
+	var raw []string
+	switch val := v.(type) {
+	case string:
+		raw = strings.Split(val, "\n")
+	case []string:
+		raw = val
+	case []any:
+		for _, item := range val {
+			if s, ok := item.(string); ok {
+				raw = append(raw, strings.Split(s, "\n")...)
+			}
+		}
+	}
+	out := make([]string, 0, len(raw))
+	for _, line := range raw {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func formatHeaderValues(headers []string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	return strings.Join(headers, "\n") + "\n"
+}
+
+// parseByteLimit 解析 aria2 的字节限速值（如 "0"、"12K"、"1M"）。
+// K/M/G 按 aria2 的 1024 进制解释（12K = 12288）。
+func parseByteLimit(v any) (int64, bool) {
+	var raw string
+	switch val := v.(type) {
+	case string:
+		raw = strings.TrimSpace(val)
+	case float64:
+		if val < 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+			return 0, false
+		}
+		return int64(val), true
+	case int:
+		if val < 0 {
+			return 0, false
+		}
+		return int64(val), true
+	case int64:
+		if val < 0 {
+			return 0, false
+		}
+		return val, true
+	case json.Number:
+		raw = val.String()
+	default:
+		return 0, false
+	}
+	if raw == "" {
+		return 0, false
+	}
+	mult := int64(1)
+	switch raw[len(raw)-1] {
+	case 'k', 'K':
+		mult = 1024
+		raw = strings.TrimSpace(raw[:len(raw)-1])
+	case 'm', 'M':
+		mult = 1024 * 1024
+		raw = strings.TrimSpace(raw[:len(raw)-1])
+	case 'g', 'G':
+		mult = 1024 * 1024 * 1024
+		raw = strings.TrimSpace(raw[:len(raw)-1])
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 || n > math.MaxInt64/mult {
+		return 0, false
+	}
+	return n * mult, true
 }
 
 // ============================== 时间 ==============================

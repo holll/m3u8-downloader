@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,8 @@ type Task struct {
 	out         string
 	explicitOut bool // out 是否为调用方显式指定（显式时禁止 AutoName 覆盖）
 	cookie      string
+	header      []string
+	limiter     *dl.RateLimiter
 	maxWorkers  int
 	maxRetry    int // 单分片重试次数
 
@@ -47,10 +50,10 @@ type Task struct {
 	tempDir string // 下载临时目录路径（重启后恢复用）
 
 	// 统计 (atomic)
-	completedLength int64 // 已完成分段数 (供进度条百分比)
-	totalLength     int64 // 总分段数
-	bytesReceived   int64 // 实际下载字节数 (供速度计算)
-	finalSize       int64 // 完成后产物的真实字节数（0 = 尚未完成）
+	completedLength atomic.Int64 // 已完成分段数 (供进度条百分比)
+	totalLength     atomic.Int64 // 总分段数
+	bytesReceived   atomic.Int64 // 实际下载字节数 (供速度计算)
+	finalSize       atomic.Int64 // 完成后产物的真实字节数（0 = 尚未完成）
 
 	// 运行中的下载器，供 Snapshot 读取实时并发度（aria2 connections）
 	dlRef atomic.Pointer[dl.Downloader]
@@ -108,12 +111,18 @@ func NewTask(rawURL string, opts Options, onUpdate UpdateFunc) *Task {
 		out:         out,
 		explicitOut: opts.Out != "",
 		cookie:      opts.Cookie,
+		header:      slices.Clone(opts.Header),
 		maxWorkers:  n,
 		maxRetry:    r,
 		createdAt:   now(),
 		onUpdate:    onUpdate,
 		doneCh:      make(chan struct{}),
 	}
+}
+
+// SetLimiter 注入全局共享限速器（由 Manager 在任务入队/恢复时调用）。
+func (t *Task) SetLimiter(limiter *dl.RateLimiter) {
+	t.limiter = limiter
 }
 
 // guessNameFromURL 从 URL 中提取默认文件名（不含扩展名）。
@@ -168,15 +177,15 @@ func (t *Task) setStatusSilent(s Status) {
 // --- 统计更新 ---
 
 func (t *Task) addBytes(n int64) {
-	atomic.AddInt64(&t.bytesReceived, n)
+	t.bytesReceived.Add(n)
 }
 
 func (t *Task) addSegment() {
-	atomic.AddInt64(&t.completedLength, 1)
+	t.completedLength.Add(1)
 }
 
 func (t *Task) setSegmentTotal(n int64) {
-	atomic.StoreInt64(&t.totalLength, n)
+	t.totalLength.Store(n)
 	if n > 0 {
 		t.resizeBitmap(n)
 	}
@@ -224,7 +233,7 @@ func (t *Task) bitfieldHex(n int64) string {
 	buf := make([]byte, 0, (n+3)/4)
 	for base := int64(0); base < n; base += 4 {
 		var v byte
-		for i := int64(0); i < 4; i++ {
+		for i := range int64(4) {
 			v <<= 1
 			idx := base + i
 			if idx >= n {
@@ -242,13 +251,13 @@ func (t *Task) bitfieldHex(n int64) string {
 
 // capCompletedAtTotal 确保 completedLength ≤ totalLength
 func (t *Task) capCompletedAtTotal() {
-	total := atomic.LoadInt64(&t.totalLength)
+	total := t.totalLength.Load()
 	for {
-		completed := atomic.LoadInt64(&t.completedLength)
+		completed := t.completedLength.Load()
 		if completed <= total {
 			return
 		}
-		if atomic.CompareAndSwapInt64(&t.completedLength, completed, total) {
+		if t.completedLength.CompareAndSwap(completed, total) {
 			return
 		}
 	}
@@ -349,7 +358,7 @@ func (t *Task) Start(onDone func()) {
 			return
 		}
 
-		dl := getDL(t.url, dlDir, t.maxWorkers, t.maxRetry, t.cookie)
+		dl := getDL(t.url, dlDir, t.maxWorkers, t.maxRetry, t.cookie, t.header, t.limiter)
 		t.dlRef.Store(dl) // 供 Snapshot 上报实时并发度
 
 		// 注册回调
@@ -377,9 +386,9 @@ func (t *Task) Start(onDone func()) {
 				if info, statErr := os.Stat(outputPath); statErr == nil && info.Size() > 0 {
 					log.Printf("[task %s] 文件已存在，跳过: %s", t.GID, outputPath)
 					t.setSegmentTotal(1)
-					atomic.StoreInt64(&t.completedLength, 1)
+					t.completedLength.Store(1)
 					t.markSegmentDone(0) // 与 numPieces=1 保持自洽
-					atomic.StoreInt64(&t.finalSize, info.Size())
+					t.finalSize.Store(info.Size())
 					os.RemoveAll(dlDir)
 					os.Remove(outputPath + ".progress")
 					t.setStatus(StatusComplete)
@@ -406,9 +415,9 @@ func (t *Task) Start(onDone func()) {
 		if info, err := os.Stat(outputPath); err == nil && info.Size() > 0 {
 			log.Printf("[task %s] 文件已存在，跳过: %s", t.GID, outputPath)
 			t.setSegmentTotal(1)
-			atomic.StoreInt64(&t.completedLength, 1)
+			t.completedLength.Store(1)
 			t.markSegmentDone(0) // 与 numPieces=1 保持自洽
-			atomic.StoreInt64(&t.finalSize, info.Size())
+			t.finalSize.Store(info.Size())
 			os.RemoveAll(dlDir)                 // 清理可能残留的临时目录
 			os.Remove(outputPath + ".progress") // 清理进度文件
 			t.setStatus(StatusComplete)
@@ -448,7 +457,7 @@ func (t *Task) Start(onDone func()) {
 		}
 		// 完成后以真实文件大小上报容量，避免合成量纲与用户看到的文件不符
 		if info, statErr := os.Stat(mv); statErr == nil {
-			atomic.StoreInt64(&t.finalSize, info.Size())
+			t.finalSize.Store(info.Size())
 		}
 		log.Printf("[task %s] 合并完成", t.GID)
 
@@ -470,13 +479,13 @@ func (t *Task) Start(onDone func()) {
 // 进度比（ratio 精确等于分片完成比例）；任务完成后改用产物文件的真实大小，
 // 使客户端的容量显示与实际文件一致。
 func (t *Task) progressBytes() (total, done int64) {
-	if size := atomic.LoadInt64(&t.finalSize); size > 0 {
+	if size := t.finalSize.Load(); size > 0 {
 		return size, size
 	}
 
 	const segScale = 1 << 20 // 1 MiB
-	total = atomic.LoadInt64(&t.totalLength) * segScale
-	done = atomic.LoadInt64(&t.completedLength) * segScale
+	total = t.totalLength.Load() * segScale
+	done = t.completedLength.Load() * segScale
 	if done > total && total > 0 {
 		done = total
 	}
@@ -506,8 +515,8 @@ func pieceLength(total, pieces int64) int64 {
 // Snapshot 返回当前状态的只读快照
 func (t *Task) Snapshot() TaskStatus {
 	s := t.Status()
-	segTotal := atomic.LoadInt64(&t.totalLength)
-	bytes := atomic.LoadInt64(&t.bytesReceived)
+	segTotal := t.totalLength.Load()
+	bytes := t.bytesReceived.Load()
 
 	// 下载速度：1s 滑动窗口瞬时速度
 	speed := int64(0)
@@ -579,19 +588,29 @@ func (t *Task) Snapshot() TaskStatus {
 
 // GetOption 返回任务的配置选项（aria2 兼容格式）。
 func (t *Task) GetOption() map[string]string {
-	return map[string]string{
+	opts := map[string]string{
 		"dir":                       t.dir,
 		"out":                       t.out,
 		"max-connection-per-server": itoa(int64(t.maxWorkers)),
 		"split":                     itoa(int64(t.maxWorkers)),
 	}
+	// AriaNg 的 retryTask 会把 getOption 的结果原样作为新任务的 options 回传；
+	// 因此必须把 cookie/header/max-retry 一并返回，否则重试会丢失鉴权与请求头。
+	if t.cookie != "" {
+		opts["cookie"] = t.cookie
+	}
+	if h := formatHeaderValues(t.header); h != "" {
+		opts["header"] = h
+	}
+	opts["max-retry"] = itoa(int64(t.maxRetry))
+	return opts
 }
 
 // ChangeOption 修改任务的配置选项。
 // active 状态同样接受（aria2 会将其作为 pending option，暂停后生效），
 // 否则 AriaNg 在下载中修改选项会报错；已停止（complete/error/removed）的任务
 // 在 aria2 中已无对应 RequestGroup，故一并拒绝。
-func (t *Task) ChangeOption(opts map[string]interface{}) error {
+func (t *Task) ChangeOption(opts map[string]any) error {
 	s := t.Status()
 	if s == StatusComplete || s == StatusError || s == StatusRemoved {
 		return fmt.Errorf("cannot change option in status: %s", s)
@@ -606,6 +625,19 @@ func (t *Task) ChangeOption(opts map[string]interface{}) error {
 	}
 	if v, ok := opts["split"]; ok {
 		t.maxWorkers = toInt(v)
+	}
+	if v, ok := opts["cookie"]; ok {
+		if cookie, ok := v.(string); ok {
+			t.cookie = cookie
+		}
+	}
+	if v, ok := opts["header"]; ok {
+		t.header = parseHeaderValues(v)
+	}
+	if v, ok := opts["max-retry"]; ok {
+		if n := toInt(v); n > 0 {
+			t.maxRetry = n
+		}
 	}
 	return nil
 }
@@ -630,12 +662,9 @@ func (t *Task) ChangeUri(delUris, addUris []string) (int, int, error) {
 	}
 
 	del := 0
-	for _, u := range delUris {
-		if u == t.url {
-			t.url = ""
-			del = 1
-			break
-		}
+	if slices.Contains(delUris, t.url) {
+		t.url = ""
+		del = 1
 	}
 
 	add := 0
@@ -682,7 +711,7 @@ func (t *Task) GetFiles() []FileInfo {
 }
 
 // getDL 创建 dl.Downloader 实例 (包级 helper, Server 模式静默)
-func getDL(url, outputDir string, maxWorkers, maxRetry int, cookie string) *dl.Downloader {
+func getDL(url, outputDir string, maxWorkers, maxRetry int, cookie string, header []string, limiter *dl.RateLimiter) *dl.Downloader {
 	cfg := dl.Config{
 		M3U8URL:    url,
 		OutputDir:  outputDir,
@@ -691,9 +720,11 @@ func getDL(url, outputDir string, maxWorkers, maxRetry int, cookie string) *dl.D
 		AutoClear:  false,
 		AutoName:   true,
 		Cookie:     cookie,
+		Header:     slices.Clone(header),
 		Insecure:   false,
 		Quiet:      true, // Server 模式不打印进度条
 		MaxRetry:   maxRetry,
+		Limiter:    limiter,
 	}
 	return dl.New(cfg)
 }
@@ -708,12 +739,14 @@ func (t *Task) SessionEntry() SessionEntry {
 		Dir:               t.dir,
 		Out:               t.out,
 		Cookie:            t.cookie,
+		Header:            slices.Clone(t.header),
 		MaxWorkers:        t.maxWorkers,
+		MaxRetry:          t.maxRetry,
 		Status:            t.Status().String(),
 		TempDir:           t.tempDir,
-		TotalSegments:     atomic.LoadInt64(&t.totalLength),
-		CompletedSegments: atomic.LoadInt64(&t.completedLength),
-		BytesReceived:     atomic.LoadInt64(&t.bytesReceived),
+		TotalSegments:     t.totalLength.Load(),
+		CompletedSegments: t.completedLength.Load(),
+		BytesReceived:     t.bytesReceived.Load(),
 	}
 }
 
@@ -723,6 +756,10 @@ func RestoreTask(entry SessionEntry, onUpdate UpdateFunc) *Task {
 	if n <= 0 {
 		n = DefaultMaxWorkers
 	}
+	r := entry.MaxRetry
+	if r <= 0 {
+		r = 5
+	}
 	t := &Task{
 		GID:         entry.GID,
 		url:         entry.URL,
@@ -730,22 +767,24 @@ func RestoreTask(entry SessionEntry, onUpdate UpdateFunc) *Task {
 		out:         entry.Out,
 		explicitOut: entry.Out != "",
 		cookie:      entry.Cookie,
+		header:      slices.Clone(entry.Header),
 		maxWorkers:  n,
+		maxRetry:    r,
 		tempDir:     entry.TempDir,
 		createdAt:   now(),
 		onUpdate:    onUpdate,
 		doneCh:      make(chan struct{}),
 	}
-	atomic.StoreInt64(&t.totalLength, entry.TotalSegments)
-	atomic.StoreInt64(&t.completedLength, entry.CompletedSegments)
-	atomic.StoreInt64(&t.bytesReceived, entry.BytesReceived)
+	t.totalLength.Store(entry.TotalSegments)
+	t.completedLength.Store(entry.CompletedSegments)
+	t.bytesReceived.Store(entry.BytesReceived)
 
 	// 如果输出目录下有 .progress 文件，用其中的进度覆盖（更精确）
 	if entry.Dir != "" && entry.Out != "" {
 		if pf, err := loadProgress(entry.Dir, entry.Out); err == nil {
-			atomic.StoreInt64(&t.totalLength, pf.TotalSegments)
-			atomic.StoreInt64(&t.completedLength, pf.CompletedSegments)
-			atomic.StoreInt64(&t.bytesReceived, pf.BytesReceived)
+			t.totalLength.Store(pf.TotalSegments)
+			t.completedLength.Store(pf.CompletedSegments)
+			t.bytesReceived.Store(pf.BytesReceived)
 		}
 	}
 
@@ -764,16 +803,13 @@ func RestoreTask(entry SessionEntry, onUpdate UpdateFunc) *Task {
 // saveProgress 将当前下载进度写入输出目录，文件名为 {out}.mp4.progress。
 // 例如 /data/1.mp4 → /data/1.mp4.progress
 func (t *Task) saveProgress(outDir, out string) {
-	total := atomic.LoadInt64(&t.totalLength)
-	completed := atomic.LoadInt64(&t.completedLength)
-	if completed > total {
-		completed = total
-	}
+	total := t.totalLength.Load()
+	completed := min(t.completedLength.Load(), total)
 	pf := ProgressFile{
 		GID:               t.GID,
 		TotalSegments:     total,
 		CompletedSegments: completed,
-		BytesReceived:     atomic.LoadInt64(&t.bytesReceived),
+		BytesReceived:     t.bytesReceived.Load(),
 		UpdatedAt:         now(),
 	}
 	data, err := json.Marshal(pf)

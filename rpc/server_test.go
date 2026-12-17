@@ -42,6 +42,20 @@ func postJSONRPC(t *testing.T, secret, body string) *httptest.ResponseRecorder {
 	return rr
 }
 
+func TestHandlePost_WrappedInvalidParams(t *testing.T) {
+	rr := postJSONRPC(t, "", `{"jsonrpc":"2.0","method":"aria2.tellStatus","params":[],"id":"test"}`)
+	var resp Response
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != ErrParams || resp.Error.Message != errParams.Message {
+		t.Fatalf("error = %+v, want %+v", resp.Error, errParams)
+	}
+	if resp.ID != "test" {
+		t.Fatalf("id = %v, want test", resp.ID)
+	}
+}
+
 // TestHandlePost_MulticallTokenInSubCalls AriaNg 的 retryTask 报文：
 // method 为 system.multicall 时顶层不加 token（isSystemMethod），token 只存在于
 // 各子调用的 params[0]。此前会因取不到顶层 token 而整体判定 Unauthorized。
@@ -58,7 +72,7 @@ func TestHandlePost_MulticallTokenInSubCalls(t *testing.T) {
 	if resp.Error != nil {
 		t.Fatalf("want authorized multicall, got error %+v", resp.Error)
 	}
-	list, ok := resp.Result.([]interface{})
+	list, ok := resp.Result.([]any)
 	if !ok || len(list) != 2 {
 		t.Fatalf("result = %#v, want 2-element array", resp.Result)
 	}
@@ -69,12 +83,23 @@ func TestHandlePost_MulticallWrongToken_Unauthorized(t *testing.T) {
 		`{"methodName":"aria2.getVersion","params":["token:wrong"]}]]}`
 
 	rr := postJSONRPC(t, "aword2020", body)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("HTTP status = %d, want 200 (aria2 multicall returns per-child faults)", rr.Code)
+	}
 	var resp Response
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if resp.Error == nil || resp.Error.Code != 1 {
-		t.Fatalf("want Unauthorized, got %+v", resp)
+	if resp.Error != nil {
+		t.Fatalf("unexpected top-level error: %+v", resp.Error)
+	}
+	list, ok := resp.Result.([]any)
+	if !ok || len(list) != 1 {
+		t.Fatalf("result = %#v, want 1-element array", resp.Result)
+	}
+	fault, ok := list[0].(map[string]any)
+	if !ok || fault["code"] != float64(1) || fault["message"] != "Unauthorized" {
+		t.Fatalf("child result = %#v, want {code:1,message:Unauthorized}", list[0])
 	}
 }
 

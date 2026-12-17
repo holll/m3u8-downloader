@@ -2,34 +2,39 @@ package dl
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
 	"m3u8-downloader/util"
 
 	"github.com/grafov/m3u8"
-	"github.com/levigross/grequests"
 )
 
 // ============================== M3U8 解析 ==============================
 
+var errMasterPlaylist = errors.New("检测到 Master Playlist，请使用具体的媒体播放列表 URL")
+
 // Parse 下载并解析 m3u8 播放列表
 func (d *Downloader) Parse() error {
-	resp, err := grequests.Get(d.m3u8URL, d.reqOpts)
+	body, err := d.fetch(d.m3u8URL)
 	if err != nil {
 		return fmt.Errorf("fetch m3u8: %w", err)
 	}
-	if !resp.Ok {
-		return fmt.Errorf("fetch m3u8: %w", newHTTPStatusError(resp.StatusCode, d.m3u8URL))
-	}
-	d.m3u8Body = resp.String()
+	d.m3u8Body = string(body)
 	host, err := util.GetHost(d.m3u8URL, d.hostType)
 	if err != nil {
 		return fmt.Errorf("resolve m3u8 host: %w", err)
 	}
 	d.m3u8Host = host
+	d.segments = nil
+	d.isFmp4 = false
+	d.isEncrypted = false
 
 	if err := d.parseWithLib(); err != nil {
+		if errors.Is(err, errMasterPlaylist) {
+			return err
+		}
 		Log.Printf("[warn] 库解析失败，降级到手写解析: %v", err)
 		return d.parseManual()
 	}
@@ -43,7 +48,7 @@ func (d *Downloader) parseWithLib() error {
 	}
 
 	if listType == m3u8.MASTER {
-		return fmt.Errorf("检测到 Master Playlist，请使用具体的媒体播放列表 URL")
+		return errMasterPlaylist
 	}
 
 	mediapl, ok := playlist.(*m3u8.MediaPlaylist)
@@ -113,11 +118,9 @@ func (d *Downloader) detectFmp4(pl *m3u8.MediaPlaylist) bool {
 }
 
 func (d *Downloader) parseManual() error {
-	lines := strings.Split(d.m3u8Body, "\n")
-	index := 0
 	var currentKey *KeyInfo
 
-	for _, line := range lines {
+	for line := range strings.Lines(d.m3u8Body) {
 		line = strings.TrimSpace(line)
 
 		if strings.HasPrefix(line, "#EXT-X-MAP") {
@@ -166,14 +169,12 @@ func (d *Downloader) parseManual() error {
 		}
 
 		if !strings.HasPrefix(line, "#") && line != "" {
-			index++
 			seg := Segment{
-				Index: index,
+				Index: len(d.segments),
 				URL:   d.resolveURL(line),
 			}
 			if currentKey != nil {
-				keyCopy := *currentKey
-				seg.Key = &keyCopy
+				seg.Key = new(*currentKey)
 			}
 			d.segments = append(d.segments, seg)
 		}

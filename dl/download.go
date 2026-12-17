@@ -4,16 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"m3u8-downloader/crypto"
-
-	"github.com/levigross/grequests"
 )
 
 // ============================== 下载 ==============================
@@ -66,36 +63,31 @@ func (d *Downloader) downloadSegments(segs []Segment) {
 	d.segErrOnce = sync.Once{}
 	d.segErr = nil
 
-	var wg sync.WaitGroup
+	var wg, drawWG sync.WaitGroup
 	limiter := make(chan struct{}, d.maxWorkers)
+	stopDraw := make(chan struct{})
 
 	if !d.quiet {
-		doneCh := make(chan struct{})
-		go func() {
+		drawWG.Go(func() {
 			ticker := time.NewTicker(200 * time.Millisecond)
 			defer ticker.Stop()
 			for {
 				select {
-				case <-doneCh:
+				case <-stopDraw:
 					return
 				case <-ticker.C:
 					d.progress.Draw("Downloading", ProgressWidth)
 				}
 			}
-		}()
-		defer func() { close(doneCh) }()
+		})
 	}
 
-	for i := range segs {
-		wg.Add(1)
+	for _, seg := range segs {
 		limiter <- struct{}{}
-		go func(seg Segment) {
-			defer func() {
-				wg.Done()
-				<-limiter
-			}()
-			atomic.AddInt64(&d.inflight, 1)
-			defer atomic.AddInt64(&d.inflight, -1)
+		wg.Go(func() {
+			defer func() { <-limiter }()
+			d.inflight.Add(1)
+			defer d.inflight.Add(-1)
 
 			if err := d.downloadSegment(seg); err != nil {
 				d.progress.Fail()
@@ -105,9 +97,11 @@ func (d *Downloader) downloadSegments(segs []Segment) {
 				}
 			}
 			d.progress.Done()
-		}(segs[i])
+		})
 	}
 	wg.Wait()
+	close(stopDraw)
+	drawWG.Wait()
 
 	if !d.quiet {
 		d.progress.Draw("Downloading", ProgressWidth)
@@ -145,10 +139,7 @@ func (d *Downloader) downloadSegment(seg Segment) error {
 
 	for attempt := 0; attempt <= d.maxRetry; attempt++ {
 		// 退避延迟：500ms→1s→1.5s→...封顶30s
-		delay := time.Duration(attempt+1) * 500 * time.Millisecond
-		if delay > 30*time.Second {
-			delay = 30 * time.Second
-		}
+		delay := min(time.Duration(attempt+1)*500*time.Millisecond, 30*time.Second)
 		if attempt > 0 {
 			time.Sleep(delay)
 		}
@@ -180,28 +171,16 @@ func (d *Downloader) downloadSegment(seg Segment) error {
 }
 
 func (d *Downloader) downloadSingle(seg Segment, filePath string) error {
-	resp, err := grequests.Get(seg.URL, d.reqOpts)
+	data, err := d.fetch(seg.URL)
 	if err != nil {
 		return err
 	}
-	if !resp.Ok {
-		return newHTTPStatusError(resp.StatusCode, seg.URL)
-	}
-
-	data := resp.Bytes()
 	if len(data) == 0 {
 		return fmt.Errorf("empty response")
 	}
 
 	if d.onBytes != nil {
 		d.onBytes(int64(len(data)))
-	}
-
-	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		expected, _ := strconv.Atoi(cl)
-		if expected > 0 && len(data) != expected {
-			return fmt.Errorf("size mismatch: got %d, expected %d", len(data), expected)
-		}
 	}
 
 	if seg.Key != nil {
@@ -240,14 +219,10 @@ func (d *Downloader) downloadSingle(seg Segment, filePath string) error {
 }
 
 func (d *Downloader) downloadInitSegment(m *MapInfo, filePath string) error {
-	resp, err := grequests.Get(m.URI, d.reqOpts)
+	data, err := d.fetch(m.URI)
 	if err != nil {
 		return err
 	}
-	if !resp.Ok {
-		return newHTTPStatusError(resp.StatusCode, m.URI)
-	}
-	data := resp.Bytes()
 	if m.Limit > 0 && m.Offset+m.Limit <= int64(len(data)) {
 		data = data[m.Offset : m.Offset+m.Limit]
 	}
@@ -262,14 +237,10 @@ func (d *Downloader) fetchKey(ki *KeyInfo) ([]byte, error) {
 	}
 	d.keyCacheMu.Unlock()
 
-	resp, err := grequests.Get(ki.URI, d.reqOpts)
+	keyData, err := d.fetch(ki.URI)
 	if err != nil {
 		return nil, err
 	}
-	if !resp.Ok {
-		return nil, fmt.Errorf("key request: %w", newHTTPStatusError(resp.StatusCode, ki.URI))
-	}
-	keyData := resp.Bytes()
 	if len(keyData) != 16 {
 		return nil, fmt.Errorf("unexpected key length: %d (expected 16)", len(keyData))
 	}
@@ -295,72 +266,78 @@ func stripBeforeSyncByte(data []byte) []byte {
 // 遍历所有 box，检查每个 box 是否在数据范围内，用于检测截断或损坏。
 // 返回 nil 表示 box 链完整、所有 box 均不超出数据边界。
 func validateFmp4Data(data []byte) error {
-	fileSize := int64(len(data))
+	return validateFmp4Boxes(bytes.NewReader(data), int64(len(data)))
+}
+
+// validateFmp4Boxes checks top-level box boundaries, not the media payload.
+func validateFmp4Boxes(r io.ReaderAt, fileSize int64) error {
 	if fileSize < 8 {
 		return fmt.Errorf("file too small: %d bytes", fileSize)
 	}
 
-	// 合法的 ISOBMFF box 类型白名单
-	validTypes := map[string]bool{
-		"ftyp": true, "styp": true, "moof": true, "mdat": true,
-		"moov": true, "free": true, "skip": true, "sidx": true,
-		"ssix": true, "prft": true, "emsg": true, "uuid": true,
-	}
-
-	const maxBoxes = 10000 // 防死循环（正常 fMP4 分片只有 3~10 个 box）
-	offset := int64(0)
-
-	for i := 0; i < maxBoxes; i++ {
-		// 刚好到达末尾 → box 链完整
-		if offset >= fileSize {
-			return nil
+	const maxBoxes = 10000
+	var offset int64
+	var header [8]byte
+	for i := 0; offset < fileSize; i++ {
+		if i == maxBoxes {
+			return fmt.Errorf("too many boxes (>%d), likely corrupted", maxBoxes)
 		}
-		// 剩余不足 8 字节 → 数据中间截断
-		if offset+8 > fileSize {
-			return fmt.Errorf("box #%d @ offset %d: incomplete header, only %d bytes remain (truncated mid-box)",
-				i, offset, fileSize-offset)
+		remaining := uint64(fileSize - offset)
+		if remaining < 8 {
+			return fmt.Errorf("box #%d @ offset %d: incomplete header, only %d bytes remain (truncated mid-box)", i, offset, remaining)
 		}
-
-		size := binary.BigEndian.Uint32(data[offset : offset+4])
-		boxType := string(data[offset+4 : offset+8])
-
-		// 第一个 box 类型必须合法
-		if i == 0 && !validTypes[boxType] {
-			return fmt.Errorf("unexpected box type %q (corrupted or encrypted)", boxType)
+		if _, err := r.ReadAt(header[:], offset); err != nil {
+			return fmt.Errorf("read box #%d @ offset %d: %w", i, offset, err)
 		}
-
-		// size == 0: box 延伸到 EOF（合法终止）
-		if size == 0 {
-			return nil
+		size := uint64(binary.BigEndian.Uint32(header[:4]))
+		boxType := header[4:8]
+		if i == 0 {
+			switch string(boxType) {
+			case "ftyp", "styp", "moof", "mdat", "moov", "free", "skip", "sidx", "ssix", "prft", "emsg", "uuid":
+			default:
+				return fmt.Errorf("unexpected box type %q (corrupted or encrypted)", boxType)
+			}
 		}
-
-		// size == 1: 扩展 64-bit size
-		effectiveSize := int64(size)
-		if size == 1 {
-			if offset+16 > fileSize {
+		minSize := uint64(8)
+		switch size {
+		case 0: // Extends to EOF.
+			size = remaining
+		case 1:
+			minSize = 16
+			if remaining < minSize {
 				return fmt.Errorf("box #%d @ offset %d: extended-size header truncated", i, offset)
 			}
-			effectiveSize = int64(binary.BigEndian.Uint64(data[offset+8 : offset+16]))
+			var extended [8]byte
+			if _, err := r.ReadAt(extended[:], offset+8); err != nil {
+				return fmt.Errorf("read extended size of box #%d @ offset %d: %w", i, offset, err)
+			}
+			size = binary.BigEndian.Uint64(extended[:])
 		}
-
-		// 检查 box 是否超出数据范围
-		nextOffset := offset + effectiveSize
-		if nextOffset > fileSize {
+		if string(boxType) == "uuid" {
+			minSize += 16 // Extended type identifier.
+		}
+		if size < minSize {
+			return fmt.Errorf("box #%d @ offset %d type=%q: size %d below header size %d", i, offset, boxType, size, minSize)
+		}
+		if size > remaining {
 			return fmt.Errorf("box #%d @ offset %d type=%q: declares %d bytes but only %d remain (truncated)",
-				i, offset, boxType, effectiveSize, fileSize-offset)
+				i, offset, boxType, size, remaining)
 		}
-
-		offset = nextOffset
+		offset += int64(size)
 	}
-
-	return fmt.Errorf("too many boxes (>%d), likely corrupted", maxBoxes)
+	return nil
 }
 
-// validateFmp4Segment 读取磁盘上的 fMP4 分片并校验其 box 链完整性。
+// validateFmp4Segment reads only top-level box headers from a file.
 func validateFmp4Segment(path string) error {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("read: %w", err)
+		return fmt.Errorf("open: %w", err)
 	}
-	return validateFmp4Data(data)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat: %w", err)
+	}
+	return validateFmp4Boxes(f, info.Size())
 }

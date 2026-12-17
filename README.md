@@ -213,6 +213,8 @@ chmod 0755 m3u8-linux-amd64
 
 ## 编译
 
+需要 Go 1.27.4 或更新版本。使用 Go 1.27 构建的 macOS 版本要求 macOS 13 或更新版本。
+
 ```bash
 go build -o m3u8-downloader .
 ```

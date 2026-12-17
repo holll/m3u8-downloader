@@ -100,7 +100,7 @@ func TestValidateFmp4Segment(t *testing.T) {
 		// 构造 box size=100000，但文件只有 8 字节
 		buf := make([]byte, 8)
 		binary.BigEndian.PutUint32(buf[0:4], 100000) // 声明 100KB
-		copy(buf[4:8], "mdat")                        // 合法 box type
+		copy(buf[4:8], "mdat")                       // 合法 box type
 		p := write("truncated.mp4", buf)
 		if err := validateFmp4Segment(p); err == nil {
 			t.Error("expected error for truncated file (box size > file size), got nil")
@@ -126,9 +126,9 @@ func TestValidateFmp4Segment(t *testing.T) {
 	t.Run("size == 1 (extended 64-bit size) valid", func(t *testing.T) {
 		// 扩展 size box：size=1, type="mdat", 8 字节扩展 size = 文件大小
 		buf := make([]byte, 16)
-		binary.BigEndian.PutUint32(buf[0:4], 1)    // size == 1 表示扩展
-		copy(buf[4:8], "mdat")                      // 合法 box type
-		binary.BigEndian.PutUint64(buf[8:16], 16)   // 扩展 64-bit size = 文件大小
+		binary.BigEndian.PutUint32(buf[0:4], 1)   // size == 1 表示扩展
+		copy(buf[4:8], "mdat")                    // 合法 box type
+		binary.BigEndian.PutUint64(buf[8:16], 16) // 扩展 64-bit size = 文件大小
 		p := write("extsize.mp4", buf)
 		if err := validateFmp4Segment(p); err != nil {
 			t.Errorf("expected valid for extended-size box, got: %v", err)
@@ -147,6 +147,31 @@ func TestValidateFmp4Segment(t *testing.T) {
 			t.Logf("correctly detected: %v", err)
 		}
 	})
+
+	for _, tt := range []struct {
+		name         string
+		size         uint32
+		extendedSize uint64
+		box          string
+	}{
+		{"short basic box", 4, 0, "mdat"},
+		{"short extended box", 1, 8, "mdat"},
+		{"overflowing extended box", 1, ^uint64(0), "mdat"},
+		{"short UUID box", 16, 0, "uuid"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := make([]byte, 16)
+			binary.BigEndian.PutUint32(buf[:4], tt.size)
+			copy(buf[4:8], tt.box)
+			binary.BigEndian.PutUint64(buf[8:], tt.extendedSize)
+			if err := validateFmp4Data(buf); err == nil {
+				t.Error("memory validation accepted an invalid box")
+			}
+			if err := validateFmp4Segment(write("invalid.mp4", buf)); err == nil {
+				t.Error("file validation accepted an invalid box")
+			}
+		})
+	}
 
 	t.Run("size == 0 (runs to EOF) — legal", func(t *testing.T) {
 		// size=0 表示 box 延伸到文件末尾 — 合法的最后 box

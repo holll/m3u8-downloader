@@ -35,13 +35,13 @@ func Load(path string) (map[string]string, error) {
 		}
 
 		// 分割 key=value
-		idx := strings.IndexByte(line, '=')
-		if idx < 0 {
+		before, after, ok := strings.Cut(line, "=")
+		if !ok {
 			continue
 		}
 
-		key := strings.TrimSpace(line[:idx])
-		value := strings.TrimSpace(line[idx+1:])
+		key := strings.TrimSpace(before)
+		value := strings.TrimSpace(after)
 
 		if key == "" {
 			continue

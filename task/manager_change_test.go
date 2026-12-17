@@ -13,7 +13,7 @@ import (
 // mustWaitingTasks 构造 n 个 waiting 任务直接注入 manager（同包测试，避免网络依赖）。
 func mustWaitingTasks(m *Manager, n int) []string {
 	gids := make([]string, 0, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		t := NewTask(fmt.Sprintf("http://test/%d/index.m3u8", i), Options{}, nil)
 		m.tasks[t.GID] = t
 		m.taskOrder = append(m.taskOrder, t.GID)
@@ -412,16 +412,16 @@ func TestChangeOption_ActiveAllowed(t *testing.T) {
 	tk := m.tasks[gids[0]]
 	tk.setStatusSilent(StatusActive)
 
-	if err := m.ChangeOption(gids[0], map[string]interface{}{"max-download-limit": "100"}); err != nil {
+	if err := m.ChangeOption(gids[0], map[string]any{"max-download-limit": "100"}); err != nil {
 		t.Fatalf("changeOption on active should be accepted: %v", err)
 	}
 	// 无效 gid 仍报错
-	if err := m.ChangeOption("ffffffffffffffff", map[string]interface{}{}); err == nil {
+	if err := m.ChangeOption("ffffffffffffffff", map[string]any{}); err == nil {
 		t.Fatal("want error for missing gid")
 	}
 	// 已停止任务拒绝（aria2 中已无对应 RequestGroup）
 	tk.setStatusSilent(StatusComplete)
-	if err := m.ChangeOption(gids[0], map[string]interface{}{}); err == nil {
+	if err := m.ChangeOption(gids[0], map[string]any{}); err == nil {
 		t.Fatal("want error for completed task")
 	}
 }
@@ -445,15 +445,15 @@ func TestAddURI_PauseOption(t *testing.T) {
 		t.Fatalf("tellWaiting = %+v, want the paused task", got)
 	}
 	// getOption 回传的 pause 选项应能再次被识别为暂停任务
-	opts := OptionsFromMap(map[string]interface{}{"pause": "true"}, 3)
+	opts := OptionsFromMap(map[string]any{"pause": "true"}, 3)
 	if !opts.Pause {
 		t.Fatal(`pause:"true" (AriaNg 的字符串写法) 应解析为 true`)
 	}
-	opts = OptionsFromMap(map[string]interface{}{"pause": true}, 3)
+	opts = OptionsFromMap(map[string]any{"pause": true}, 3)
 	if !opts.Pause {
 		t.Fatal("pause:true (bool) 应解析为 true")
 	}
-	if OptionsFromMap(map[string]interface{}{}, 3).Pause {
+	if OptionsFromMap(map[string]any{}, 3).Pause {
 		t.Fatal("缺省 pause 应为 false")
 	}
 }
@@ -499,7 +499,7 @@ func TestSnapshot_BitfieldReflectsProgress(t *testing.T) {
 	gids := mustWaitingTasks(m, 1)
 	tk := m.tasks[gids[0]]
 	tk.setSegmentTotal(8)
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		tk.markSegmentDone(i)
 	}
 	snap := tk.Snapshot()
@@ -517,7 +517,7 @@ func TestSnapshot_BitfieldReflectsProgress(t *testing.T) {
 // 每次都退化为全量请求。
 func TestListMethods_EmptyIsArray(t *testing.T) {
 	m := NewManager(1, 3, ".", "")
-	cases := map[string]interface{}{
+	cases := map[string]any{
 		"tellActive":  m.TellActive(),
 		"tellWaiting": m.TellWaiting(0, 100),
 		"tellStopped": m.TellStopped(-1, 1000),

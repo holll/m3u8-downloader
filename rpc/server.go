@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -111,78 +112,95 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, nil, errParse)
 		return
 	}
+	body = bytes.TrimSpace(body)
 
-	// 鉴权：支持 URL query / header / params[0] 三种方式
-	if s.secret != "" {
-		if !s.authenticate(r) && !s.authenticateBody(body) {
-			writeError(w, nil, &RPCError{Code: 1, Message: "Unauthorized"})
-			return
-		}
-	}
-
+	// JSON-RPC batch 的每个子请求各自鉴权；顶层不要求 token。
 	if len(body) > 0 && body[0] == '[' {
 		s.handleBatch(w, body)
 		return
 	}
-
 	s.handleSingle(w, body)
 }
 
-// handleGet 处理 GET 请求（aria2 兼容：?method=M&id=I&params=BASE64_JSON）
-// AriaNg 的 GET 模式将 token 放在 params base64 数组首位，故鉴权需解码 params 校验。
+// handleGet 处理 GET 请求（aria2 兼容：?method=M&id=I&params=BASE64_JSON）。
+// 官方 GET batch 不带 method/id，整个请求数组放在 params 中。
+// 鉴权按 aria2 契约由每个方法的 params[0] 携带 token:<secret>，
+// system.listMethods/system.listNotifications 免 token。
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	method := q.Get("method")
-	if method == "" {
-		writeError(w, nil, errInvalidReq)
+	callback := q.Get("jsoncallback")
+	if callback != "" && !validJSONPCallback(callback) {
+		writeError(w, nil, errParams)
 		return
 	}
 
-	idStr := q.Get("id")
-	var id json.RawMessage
-	if idStr != "" {
-		id = json.RawMessage(`"` + idStr + `"`)
+	paramsRaw := q.Get("params")
+	var decoded []byte
+	if paramsRaw != "" {
+		var err error
+		decoded, err = base64.StdEncoding.DecodeString(paramsRaw)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(paramsRaw)
+		}
+		if err != nil {
+			writeError(w, nil, errParams)
+			return
+		}
 	}
 
-	// params: base64 编码的 JSON 数组，缺失时视为空数组
-	paramsRaw := q.Get("params")
-	var params json.RawMessage
-	if paramsRaw != "" {
-		decoded, err := base64.StdEncoding.DecodeString(paramsRaw)
-		if err != nil {
+	method := q.Get("method")
+	if method == "" {
+		trimmed := bytes.TrimSpace(decoded)
+		if len(trimmed) == 0 || trimmed[0] != '[' {
+			writeError(w, nil, errInvalidReq)
+			return
+		}
+		s.handleBatchWithCallback(w, trimmed, callback)
+		return
+	}
+
+	id := parseQueryID(q.Get("id"))
+	params := json.RawMessage(`[]`)
+	if len(decoded) > 0 {
+		if !json.Valid(decoded) {
 			writeError(w, id, errParams)
 			return
 		}
 		params = json.RawMessage(decoded)
-	} else {
-		params = json.RawMessage(`[]`)
 	}
 
-	// 鉴权：URL query token / Authorization header / params 数组首位 token（aria2 GET 模式）
-	if s.secret != "" {
-		ok := s.authenticate(r)
-		if !ok {
-			if tok := paramsToken(params); tok != "" {
-				ok = tok == "token:"+s.secret || tok == s.secret
-			}
-		}
-		if !ok {
-			writeError(w, id, &RPCError{Code: 1, Message: "Unauthorized"})
-			return
-		}
-	}
-
-	// 移除 params[0] 的 token（若存在），避免被当作业务参数
-	params = stripToken(params)
-
-	req := Request{
+	resp, _ := s.handleRequest(Request{
 		JSONRPC: "2.0",
 		Method:  method,
 		Params:  params,
 		ID:      id,
+	})
+	writeSingleResponse(w, resp, callback)
+}
+
+func parseQueryID(raw string) json.RawMessage {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
 	}
-	resp := s.dispatch(req)
-	writeJSON(w, resp)
+	if json.Valid([]byte(raw)) {
+		return json.RawMessage(raw)
+	}
+	b, _ := json.Marshal(raw)
+	return json.RawMessage(b)
+}
+
+func validJSONPCallback(callback string) bool {
+	for i, r := range callback {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '$' || r == '.' {
+			if i == 0 && r >= '0' && r <= '9' {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // ============================== WebSocket (stdlib, 无外部依赖) ==============================
@@ -282,13 +300,16 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn.Write([]byte(resp))
 
 	client := &wsClient{conn: conn}
-	// 消息循环
+	// 消息循环。WebSocket 认证不再只做首包一次性判定：每个请求调用都按
+	// aria2 契约在自身 params[0] 校验 token；只有至少一个调用通过鉴权后
+	// 才注册通知接收者，未认证/错误的连接保持打开并返回错误响应。
 	buf := make([]byte, 1<<20)
-	authed := s.secret == "" // 无 secret 则跳过认证
-	if authed {
-		s.registerWS(client)
-		defer s.unregisterWS(client)
-	}
+	registered := false
+	defer func() {
+		if registered {
+			s.unregisterWS(client)
+		}
+	}()
 
 	for {
 		// 读取 WebSocket 帧
@@ -307,71 +328,71 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if op == 9 { // ping → pong
-				// 未认证时不允许通过 ping 帧保持连接
-				if !authed {
-					log.Printf("[RPC-ws] ping before auth, closing")
-					return
-				}
 				_ = client.send(msg, 10) // pong
 				continue
-			}
-			// 未认证时收到非文本帧，关闭连接
-			if !authed {
-				log.Printf("[RPC-ws] non-text frame before auth (opcode=%d), closing", op)
-				return
 			}
 			log.Printf("[RPC-ws] ignoring opcode=%d len=%d", op, len(msg))
 			continue
 		}
 
-		// WebSocket 层认证：首条消息必须包含有效 token
-		if !authed {
-			if tok := extractToken(msg); tok == "token:"+s.secret || tok == s.secret {
-				authed = true
-				s.registerWS(client)
-				defer s.unregisterWS(client)
-			} else {
-				log.Printf("[RPC-ws] auth failed, closing")
-				_ = client.send([]byte(`{"jsonrpc":"2.0","error":{"code":1,"message":"Unauthorized"},"id":null}`), 1)
-				return
-			}
-		}
+		msg = bytes.TrimSpace(msg)
+		var respBytes []byte
 
-		// 解析 JSON-RPC（支持单条和批量）
-		msg = bytes.TrimLeft(msg, " \t\r\n")
 		if len(msg) > 0 && msg[0] == '[' {
 			// 批量请求
 			var reqs []Request
 			if err := json.Unmarshal(msg, &reqs); err != nil {
-				log.Printf("[RPC-ws] batch json: %v", err)
+				writeWSResponse(client, newError(nil, errParse))
 				continue
+			}
+			// 先按鉴权结果注册，再分发；否则 addUri 等首条请求触发的
+			// 通知会在客户端成为通知接收者之前发出。
+			if !registered {
+				for _, req := range reqs {
+					if ok, _ := s.authorizeRequest(req); ok {
+						s.registerWS(client)
+						registered = true
+						break
+					}
+				}
 			}
 			responses := make([]Response, 0, len(reqs))
 			for _, req := range reqs {
-				req.Params = stripToken(req.Params)
-				responses = append(responses, s.dispatch(req))
+				resp, _ := s.handleRequest(req)
+				responses = append(responses, resp)
 			}
-			respBytes, _ := json.Marshal(responses)
-			if err := client.send(respBytes, 1); err != nil {
-				log.Printf("[RPC-ws] write: %v", err)
-				return
-			}
+			respBytes, _ = json.Marshal(responses)
 		} else {
 			// 单条请求
 			var req Request
 			if err := json.Unmarshal(msg, &req); err != nil {
-				log.Printf("[RPC-ws] json: %v", err)
+				writeWSResponse(client, newError(nil, errParse))
 				continue
 			}
-			req.Params = stripToken(req.Params)
-
-			resp := s.dispatch(req)
-			respBytes, _ := json.Marshal(resp)
-			if err := client.send(respBytes, 1); err != nil {
-				log.Printf("[RPC-ws] write: %v", err)
-				return
+			if !registered {
+				if ok, _ := s.authorizeRequest(req); ok {
+					s.registerWS(client)
+					registered = true
+				}
 			}
+			resp, _ := s.handleRequest(req)
+			respBytes, _ = json.Marshal(resp)
 		}
+
+		if err := client.send(respBytes, 1); err != nil {
+			log.Printf("[RPC-ws] write: %v", err)
+			return
+		}
+	}
+}
+
+func writeWSResponse(client *wsClient, resp Response) {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	if err := client.send(b, 1); err != nil {
+		log.Printf("[RPC-ws] write: %v", err)
 	}
 }
 
@@ -441,71 +462,88 @@ func writeWSFrame(conn net.Conn, payload []byte, opcode byte) error {
 
 // ============================== 鉴权 ==============================
 
-func (s *Server) authenticate(r *http.Request) bool {
-	// token:secret 参数 (aria2 兼容)
-	if tok := r.URL.Query().Get("token"); tok != "" {
-		return tok == "token:"+s.secret || tok == s.secret
-	}
-	// Authorization Bearer header
-	if auth := r.Header.Get("Authorization"); auth != "" {
-		parts := strings.SplitN(auth, " ", 2)
-		if len(parts) == 2 && strings.EqualFold(parts[0], "bearer") {
-			v := parts[1]
-			return v == s.secret || v == "token:"+s.secret
-		}
-	}
-	return false
+func isSystemAuthExempt(method string) bool {
+	return method == "system.listMethods" || method == "system.listNotifications"
 }
 
-// authenticateBody 从 JSON body 的 params[0] 提取 token
-func (s *Server) authenticateBody(body []byte) bool {
-	tok := extractToken(body)
-	return tok == "token:"+s.secret || tok == s.secret
-}
-
-// extractToken 从 JSON-RPC 消息中提取 token。
-func extractToken(body []byte) string {
-	var req struct {
-		Params json.RawMessage `json:"params"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return ""
-	}
-	return paramsToken(req.Params)
-}
-
-// paramsToken 从已解码的 params 数组提取 token。
-// 普通方法的 token 位于 params[0]；而 system.multicall 顶层不带 token，
-// token 位于各子调用的 params[0]（aria2 对 system.* 方法不追加顶层 token，
-// AriaNg 的 buildRequestContext 亦如此），故需下钻一层。
-func paramsToken(raw json.RawMessage) string {
+func tokenParam(raw json.RawMessage) string {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(raw, &arr); err != nil || len(arr) == 0 {
 		return ""
 	}
 	var tok string
-	if err := json.Unmarshal(arr[0], &tok); err == nil && tok != "" {
-		return tok
-	}
-	// params[0] 非字符串：按 multicall 的调用列表解析
-	var calls []struct {
-		Params []json.RawMessage `json:"params"`
-	}
-	if err := json.Unmarshal(arr[0], &calls); err != nil {
+	if err := json.Unmarshal(arr[0], &tok); err != nil {
 		return ""
 	}
-	for _, c := range calls {
-		if len(c.Params) == 0 {
+	return tok
+}
+
+func tokenMatchesSecret(raw json.RawMessage, secret string) bool {
+	return secret != "" && tokenParam(raw) == "token:"+secret
+}
+
+func (s *Server) tokenMatches(raw json.RawMessage) bool {
+	return tokenMatchesSecret(raw, s.secret)
+}
+
+// authorizeRequest 按 aria2 契约校验每个调用自身的 token：
+// 普通方法必须在 params[0] 携带 token:<secret>；system.listMethods 和
+// system.listNotifications 免 token；system.multicall 外层不要求 token，
+// 由 handleMulticallWithSecret 逐子调用校验。返回值 authorized 用于
+// WebSocket 通知注册：免 token 的系统查询不会让连接获得通知接收资格。
+func (s *Server) authorizeRequest(req Request) (bool, *RPCError) {
+	if s.secret == "" {
+		return true, nil
+	}
+	if isSystemAuthExempt(req.Method) {
+		return s.tokenMatches(req.Params), nil
+	}
+	if req.Method == "system.multicall" {
+		return s.multicallHasValidAuth(req.Params), nil
+	}
+	if !s.tokenMatches(req.Params) {
+		return false, &RPCError{Code: 1, Message: "Unauthorized"}
+	}
+	return true, nil
+}
+
+func (s *Server) multicallHasValidAuth(raw json.RawMessage) bool {
+	calls, ok := parseMulticallCalls(raw)
+	if !ok || len(calls) == 0 {
+		return false
+	}
+	hasTokenMethod := false
+	for _, call := range calls {
+		if call.MethodName == "system.multicall" {
+			return false
+		}
+		if isSystemAuthExempt(call.MethodName) {
 			continue
 		}
-		if err := json.Unmarshal(c.Params[0], &tok); err == nil && tok != "" {
-			return tok
+		hasTokenMethod = true
+		params, _ := json.Marshal(call.Params)
+		if !s.tokenMatches(params) {
+			return false
 		}
 	}
-	return ""
+	return hasTokenMethod
 }
 
 // ============================== 请求处理 ==============================
+
+// handleRequest 校验 id、逐调用鉴权、剥离 token 后分发。
+// 返回的 authorized 仅表示本次调用是否具备有效 token（或服务未启用 secret）。
+func (s *Server) handleRequest(req Request) (Response, bool) {
+	if len(req.ID) == 0 {
+		return newError(nil, errInvalidReq), false
+	}
+	authorized, authErr := s.authorizeRequest(req)
+	if authErr != nil {
+		return newError(parseID(req.ID), authErr), false
+	}
+	req.Params = stripToken(req.Params)
+	return s.dispatch(req), authorized
+}
 
 func (s *Server) handleSingle(w http.ResponseWriter, body []byte) {
 	var req Request
@@ -513,25 +551,31 @@ func (s *Server) handleSingle(w http.ResponseWriter, body []byte) {
 		writeError(w, nil, errParse)
 		return
 	}
-	req.Params = stripToken(req.Params)
-
-	resp := s.dispatch(req)
-	writeJSON(w, resp)
+	resp, _ := s.handleRequest(req)
+	writeSingleResponse(w, resp, "")
 }
 
 func (s *Server) handleBatch(w http.ResponseWriter, body []byte) {
+	s.handleBatchWithCallback(w, body, "")
+}
+
+func (s *Server) handleBatchWithCallback(w http.ResponseWriter, body []byte, callback string) {
 	var reqs []Request
 	if err := json.Unmarshal(body, &reqs); err != nil {
 		writeError(w, nil, errParse)
 		return
 	}
+	if len(reqs) == 0 {
+		writeError(w, nil, errInvalidReq)
+		return
+	}
 
 	responses := make([]Response, 0, len(reqs))
 	for _, req := range reqs {
-		req.Params = stripToken(req.Params)
-		responses = append(responses, s.dispatch(req))
+		resp, _ := s.handleRequest(req)
+		responses = append(responses, resp)
 	}
-	writeJSON(w, responses)
+	writeJSONCallback(w, responses, callback)
 }
 
 // stripToken 从 params 数组中移除首位 token（aria2 兼容）
@@ -558,14 +602,19 @@ func stripToken(raw json.RawMessage) json.RawMessage {
 func (s *Server) dispatch(req Request) Response {
 	id := parseID(req.ID)
 
-	h, ok := Dispatch(req.Method)
-	if !ok {
-		return newError(id, errMethod)
+	var result any
+	var err error
+	if req.Method == "system.multicall" {
+		result, err = handleMulticallWithSecret(req.Params, s.manager, s.secret)
+	} else {
+		h, ok := Dispatch(req.Method)
+		if !ok {
+			return newError(id, errMethod)
+		}
+		result, err = h(req.Params, s.manager)
 	}
-
-	result, err := h(req.Params, s.manager)
 	if err != nil {
-		if rpcErr, ok := err.(*RPCError); ok {
+		if rpcErr, ok := errors.AsType[*RPCError](err); ok {
 			return newError(id, rpcErr)
 		}
 		log.Printf("[RPC] method %s: %v", req.Method, err)
@@ -577,15 +626,59 @@ func (s *Server) dispatch(req Request) Response {
 
 // ============================== HTTP 响应辅助 ==============================
 
-func writeJSON(w http.ResponseWriter, v interface{}) {
+func writePayload(w http.ResponseWriter, payload []byte, status int, callback string) {
+	if callback != "" {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		body := make([]byte, 0, len(callback)+len(payload)+3)
+		body = append(body, callback...)
+		body = append(body, '(')
+		body = append(body, payload...)
+		body = append(body, ')', '\n')
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	json.NewEncoder(w).Encode(v)
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+	_, _ = w.Write([]byte("\n"))
 }
 
-func writeError(w http.ResponseWriter, id interface{}, rpcErr *RPCError) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusOK) // JSON-RPC 错误仍返回 200
-	json.NewEncoder(w).Encode(newError(id, rpcErr))
+func writeJSON(w http.ResponseWriter, v any) {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		log.Printf("[RPC] marshal response: %v", err)
+		payload = []byte(`{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}`)
+	}
+	writePayload(w, payload, http.StatusOK, "")
+}
+
+func writeJSONCallback(w http.ResponseWriter, v any, callback string) {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		log.Printf("[RPC] marshal response: %v", err)
+		writeError(w, nil, errInternal)
+		return
+	}
+	writePayload(w, payload, http.StatusOK, callback)
+}
+
+func writeSingleResponse(w http.ResponseWriter, resp Response, callback string) {
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		log.Printf("[RPC] marshal response: %v", err)
+		writeError(w, nil, errInternal)
+		return
+	}
+	status := http.StatusOK
+	if resp.Error != nil {
+		status = http.StatusBadRequest
+	}
+	writePayload(w, payload, status, callback)
+}
+
+func writeError(w http.ResponseWriter, id any, rpcErr *RPCError) {
+	writeSingleResponse(w, newError(id, rpcErr), "")
 }
 
 // ============================== CORS 中间件 ==============================

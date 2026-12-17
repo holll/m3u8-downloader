@@ -18,10 +18,10 @@ type Request struct {
 
 // Response JSON-RPC 响应
 type Response struct {
-	JSONRPC string      `json:"jsonrpc"`
-	Result  interface{} `json:"result,omitempty"`
-	Error   *RPCError   `json:"error,omitempty"`
-	ID      interface{} `json:"id"`
+	JSONRPC string    `json:"jsonrpc"`
+	Result  any       `json:"result,omitempty"`
+	Error   *RPCError `json:"error,omitempty"`
+	ID      any       `json:"id"`
 }
 
 // RPCError JSON-RPC 错误
@@ -55,7 +55,7 @@ var (
 // ============================== 辅助 ==============================
 
 // newResponse 构造成功响应
-func newResponse(id interface{}, result interface{}) Response {
+func newResponse(id any, result any) Response {
 	return Response{
 		JSONRPC: "2.0",
 		Result:  result,
@@ -64,7 +64,7 @@ func newResponse(id interface{}, result interface{}) Response {
 }
 
 // newError 构造错误响应
-func newError(id interface{}, err *RPCError) Response {
+func newError(id any, err *RPCError) Response {
 	return Response{
 		JSONRPC: "2.0",
 		Error:   err,
@@ -73,7 +73,7 @@ func newError(id interface{}, err *RPCError) Response {
 }
 
 // parseID 尝试将 json.RawMessage 的 ID 解析为可用类型
-func parseID(raw json.RawMessage) interface{} {
+func parseID(raw json.RawMessage) any {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
@@ -94,7 +94,7 @@ func parseID(raw json.RawMessage) interface{} {
 
 // parseParams 将 json.RawMessage params 解析到目标结构体
 // params 必须是 JSON 数组，取第一个元素
-func parseParams(raw json.RawMessage, v interface{}) error {
+func parseParams(raw json.RawMessage, v any) error {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(raw, &arr); err != nil {
 		return fmt.Errorf("%w: expected array", errParams)
@@ -109,7 +109,7 @@ func parseParams(raw json.RawMessage, v interface{}) error {
 }
 
 // parseParams2 解析 params 数组的前两个元素
-func parseParams2(raw json.RawMessage, v1, v2 interface{}) error {
+func parseParams2(raw json.RawMessage, v1, v2 any) error {
 	var arr []json.RawMessage
 	if err := json.Unmarshal(raw, &arr); err != nil {
 		return fmt.Errorf("%w: expected array", errParams)

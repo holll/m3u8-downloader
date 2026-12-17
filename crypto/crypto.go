@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"fmt"
 )
 
 // ============================== PKCS7 填充 ==============================
@@ -42,6 +43,9 @@ func AesEncrypt(origData, key []byte, ivs ...[]byte) ([]byte, error) {
 	} else {
 		iv = ivs[0]
 	}
+	if len(iv) < blockSize {
+		return nil, fmt.Errorf("AES CBC IV too short: %d bytes, need %d", len(iv), blockSize)
+	}
 	origData = pkcs7Padding(origData, blockSize)
 	blockMode := cipher.NewCBCEncrypter(block, iv[:blockSize])
 	crypted := make([]byte, len(origData))
@@ -61,6 +65,12 @@ func AesDecrypt(crypted, key []byte, ivs ...[]byte) ([]byte, error) {
 		iv = key
 	} else {
 		iv = ivs[0]
+	}
+	if len(iv) < blockSize {
+		return nil, fmt.Errorf("AES CBC IV too short: %d bytes, need %d", len(iv), blockSize)
+	}
+	if len(crypted) == 0 || len(crypted)%blockSize != 0 {
+		return nil, fmt.Errorf("invalid AES CBC ciphertext length: %d", len(crypted))
 	}
 	blockMode := cipher.NewCBCDecrypter(block, iv[:blockSize])
 	origData := make([]byte, len(crypted))
